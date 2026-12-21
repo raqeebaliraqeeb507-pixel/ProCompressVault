@@ -1,6 +1,12 @@
 package com.procompress.vault
 
 import android.app.Activity
+import android.content.Context
+import android.content.IntentSender
+import android.os.Build
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import androidx.activity.result.IntentSenderRequest
 import android.content.Intent
 import android.net.Uri
 import android.view.WindowManager
@@ -43,95 +49,108 @@ fun VideoPlayer(uri: Uri, muted: Boolean, modifier: Modifier = Modifier) {
     AndroidView(factory = { PlayerView(it).apply { this.player = player } }, update = { it.player = player }, modifier = modifier)
 }
 
-// ---------------- Compress ----------------
+// ---------------- Compress (batch) ----------------
+private fun deleteOriginals(c: Context, uris: List<Uri>, launch: (IntentSender) -> Unit, done: (Boolean) -> Unit) {
+    fun tryDel(u: Uri): Boolean {
+        try { if (DocumentsContract.deleteDocument(c.contentResolver, u)) return true } catch (_: Exception) {}
+        try { if (c.contentResolver.delete(u, null, null) > 0) return true } catch (_: Exception) {}
+        return false
+    }
+    val left = uris.filter { !tryDel(it) }
+    if (left.isEmpty()) { done(true); return }
+    if (Build.VERSION.SDK_INT >= 30) {
+        try {
+            val m = left.mapNotNull { if (Build.VERSION.SDK_INT >= 31) MediaStore.getMediaUri(c, it) else it }
+            if (m.isNotEmpty()) { launch(MediaStore.createDeleteRequest(c.contentResolver, m).intentSender); return }
+        } catch (_: Exception) {}
+    }
+    done(false)
+}
+
 @Composable
 fun CompressScreen(vm: CompressVM, act: MainActivity) {
     val ctx = LocalContext.current
     var msg by remember { mutableStateOf<String?>(null) }
+    var preview by remember { mutableIntStateOf(0) }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
-        val u = r.data?.data
-        if (r.resultCode == Activity.RESULT_OK && u != null) {
-            try {
-                ctx.contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-            } catch (_: Exception) {
-                try { ctx.contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
-            }
-            msg = null; vm.pick(u)
-        }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { l ->
+        if (l.isNotEmpty()) { msg = null; preview = 0; vm.pick(l) }
     }
     val delLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
-        if (r.resultCode == Activity.RESULT_OK) { vm.originalGone = true; msg = "Original deleted. Space freed." }
+        if (r.resultCode == Activity.RESULT_OK) { vm.originalsGone = true; msg = "Originals deleted. Space freed." }
     }
     DisposableEffect(vm.running) {
         if (vm.running) act.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         onDispose { act.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
 
-    val info = vm.info; val plan = vm.plan; val out = vm.output
+    val queue = vm.queue; val done = vm.done
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Button(
-            onClick = {
-                picker.launch(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    type = "video/*"; addCategory(Intent.CATEGORY_OPENABLE)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-                })
-            },
-            enabled = !vm.running, modifier = Modifier.fillMaxWidth()
-        ) { Text("Pick Video") }
-
+        Button(onClick = { picker.launch("video/*") }, enabled = !vm.running, modifier = Modifier.fillMaxWidth()) {
+            Text("Pick Videos (select several)")
+        }
         vm.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
 
-        if (info != null && plan != null) {
+        if (queue.isNotEmpty() && !vm.finished) {
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(info.name, fontWeight = FontWeight.Bold, maxLines = 1)
-                    Text("Original size: ${fmt(info.sizeBytes)}")
-                    Text("Final compressed size: ~${fmt(plan.targetBytes)}", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-                    Text("${info.width}×${info.height} → " + (if (plan.outHeight != null) "1080p" else "same HD resolution") + " · HEVC/AAC")
+                    Text("${queue.size} video(s) selected", fontWeight = FontWeight.Bold)
+                    queue.take(5).forEach { Text("• ${it.name} (${fmt(it.sizeBytes)})", maxLines = 1, style = MaterialTheme.typography.bodySmall) }
+                    if (queue.size > 5) Text("+ ${queue.size - 5} more", style = MaterialTheme.typography.bodySmall)
+                    Text("Original total: ${fmt(queue.sumOf { it.sizeBytes })}")
+                    Text("Final total: ~${fmt(queue.sumOf { Compressor.plan(it).targetBytes })}", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                    Text("Up to 1080p · HEVC/H.264 · AAC", style = MaterialTheme.typography.bodySmall)
                 }
             }
-        }
-        if (info != null && out == null) {
             if (!vm.running) {
                 Button(onClick = { vm.compress() }, modifier = Modifier.fillMaxWidth()) { Text("Compress Now") }
             } else {
-                LinearProgressIndicator(progress = { vm.progress / 100f }, modifier = Modifier.fillMaxWidth())
-                Text("${vm.progress}% · ${vm.codec}")
+                val overall = ((vm.current + vm.progress / 100f) / queue.size).coerceIn(0f, 1f)
+                LinearProgressIndicator(progress = { overall }, modifier = Modifier.fillMaxWidth())
+                Text("Compressing video ${vm.current + 1} of ${queue.size}… ${vm.progress}%", fontWeight = FontWeight.Bold)
+                Text("${queue.getOrNull(vm.current)?.name ?: ""} · ${vm.codec}", maxLines = 1, style = MaterialTheme.typography.bodySmall)
                 OutlinedButton(onClick = { vm.cancel() }, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
             }
         }
-        if (info != null && out != null) {
-            Text("Original: ${fmt(info.sizeBytes)}  →  Compressed: ${fmt(out.length())}", fontWeight = FontWeight.Bold)
-            Text("Saved ${fmt((info.sizeBytes - out.length()).coerceAtLeast(0))}", color = MaterialTheme.colorScheme.primary)
-            var saved by remember(out) { mutableStateOf(false) }
-            Row(Modifier.fillMaxWidth().height(220.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Column(Modifier.weight(1f)) {
-                    Text("Original", style = MaterialTheme.typography.labelMedium)
-                    if (!vm.originalGone) VideoPlayer(info.uri, true, Modifier.fillMaxWidth().weight(1f)) else Text("Deleted")
-                }
-                Column(Modifier.weight(1f)) {
-                    Text("Compressed", style = MaterialTheme.typography.labelMedium)
-                    VideoPlayer(Uri.fromFile(out), false, Modifier.fillMaxWidth().weight(1f))
-                }
-            }
-            Button(onClick = {
-                msg = if (Vault.moveIn(ctx, out)) "Moved to Vault. Open Locked Vault to watch it." else "Move failed."
-                vm.reset()
-            }, modifier = Modifier.fillMaxWidth()) { Text("🔒 Move to Vault") }
-            Button(enabled = !saved, onClick = {
-                if (Vault.saveToGallery(ctx, out, info.sizeBytes) != null) { saved = true; msg = "Saved to Gallery › Compressor App." }
-                else msg = "Gallery save needs Android 10+."
-            }, modifier = Modifier.fillMaxWidth()) { Text(if (saved) "✓ Saved to Gallery" else "Save to Gallery") }
-            OutlinedButton(
-                onClick = {
-                    Vault.deleteOriginal(ctx, info.uri, { delLauncher.launch(androidx.activity.result.IntentSenderRequest.Builder(it).build()) }) { ok ->
-                        if (ok) { vm.originalGone = true; msg = "Original deleted. Space freed." } else msg = "Could not delete original. Delete it from your Gallery."
+
+        if (vm.finished) {
+            if (done.isNotEmpty()) {
+                Text("Original: ${fmt(done.sumOf { it.info.sizeBytes })}  →  Compressed: ${fmt(done.sumOf { it.file.length() })}", fontWeight = FontWeight.Bold)
+                done.getOrNull(preview)?.let { d ->
+                    Row(Modifier.fillMaxWidth().height(220.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Original", style = MaterialTheme.typography.labelMedium)
+                            if (!vm.originalsGone) VideoPlayer(d.info.uri, true, Modifier.fillMaxWidth().weight(1f)) else Text("Deleted")
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Text("Compressed", style = MaterialTheme.typography.labelMedium)
+                            VideoPlayer(Uri.fromFile(d.file), false, Modifier.fillMaxWidth().weight(1f))
+                        }
                     }
-                },
-                enabled = !vm.originalGone, modifier = Modifier.fillMaxWidth()
-            ) { Text("Delete Original to Free Space") }
-            TextButton(onClick = { vm.reset() }, modifier = Modifier.fillMaxWidth()) { Text("Compress another video") }
+                }
+                done.forEachIndexed { i, d ->
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(d.info.name, fontWeight = FontWeight.Bold, maxLines = 1)
+                            Text("${fmt(d.info.sizeBytes)} → ${fmt(d.file.length())}", style = MaterialTheme.typography.bodySmall)
+                            Text(if (d.gallery != null) "✓ Saved to Gallery › Compressor App" else "Kept in app (gallery save needs Android 10+)", style = MaterialTheme.typography.bodySmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = { preview = i }) { Text("Preview") }
+                                Button(onClick = { msg = if (vm.moveToVault(d)) "Moved to Vault (removed from Gallery)." else "Move failed." }) { Text("🔒 Move to Vault") }
+                            }
+                        }
+                    }
+                }
+                OutlinedButton(
+                    enabled = !vm.originalsGone, modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        deleteOriginals(ctx, done.map { it.info.uri }, { delLauncher.launch(IntentSenderRequest.Builder(it).build()) }) { ok ->
+                            if (ok) { vm.originalsGone = true; msg = "Originals deleted. Space freed." } else msg = "Could not delete some originals. Delete them from your Gallery."
+                        }
+                    }
+                ) { Text("Delete Originals to Free Space") }
+            }
+            TextButton(onClick = { vm.reset(); preview = 0 }, modifier = Modifier.fillMaxWidth()) { Text("Compress more videos") }
         }
         msg?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
     }

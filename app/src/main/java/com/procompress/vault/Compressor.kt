@@ -39,7 +39,7 @@ data class VideoInfo(val uri: Uri, val name: String, val sizeBytes: Long, val du
 data class Plan(val targetBytes: Long, val videoBitrate: Int, val outHeight: Int?)
 
 object Compressor {
-    private const val RATIO = 0.25          // 1 GB -> ~256 MB
+    private const val RATIO = 0.20          // 1 GB -> ~205 MB
     private const val AUDIO_BPS = 160_000L
 
     fun probe(ctx: Context, uri: Uri): VideoInfo? {
@@ -109,15 +109,18 @@ object Compressor {
     }
 }
 
+data class Done(val info: VideoInfo, val file: File, val gallery: Uri?)
+
 class CompressVM(app: Application) : AndroidViewModel(app) {
-    var info by mutableStateOf<VideoInfo?>(null)
-    var plan by mutableStateOf<Plan?>(null)
+    var queue by mutableStateOf<List<VideoInfo>>(emptyList())
+    var done by mutableStateOf<List<Done>>(emptyList())
+    var current by mutableIntStateOf(0)
     var progress by mutableIntStateOf(0)
     var running by mutableStateOf(false)
-    var output by mutableStateOf<File?>(null)
+    var finished by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
     var codec by mutableStateOf("")
-    var originalGone by mutableStateOf(false)
+    var originalsGone by mutableStateOf(false)
 
     private var transformer: Transformer? = null
     private var currentOut: File? = null
@@ -131,48 +134,72 @@ class CompressVM(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun pick(uri: Uri) {
+    fun pick(uris: List<Uri>) {
         reset()
         viewModelScope.launch {
-            val i = withContext(Dispatchers.IO) { Compressor.probe(getApplication(), uri) }
-            if (i == null) error = "Could not read this video." else { info = i; plan = Compressor.plan(i) }
+            val l = withContext(Dispatchers.IO) { uris.mapNotNull { Compressor.probe(getApplication(), it) } }
+            if (l.isEmpty()) error = "Could not read the selected video(s)."
+            else { queue = l; if (l.size < uris.size) error = "${uris.size - l.size} file(s) skipped (unreadable)." }
         }
     }
 
     fun compress() {
-        val i = info ?: return
-        val p = plan ?: return
-        val ctx = getApplication<Application>()
-        val out = File(Vault.compressedDir(ctx), "PC_${System.currentTimeMillis()}.mp4")
-        currentOut = out
-        running = true; progress = 0; error = null
-        go(i, p, out, Compressor.hevcSupported())
+        if (queue.isEmpty() || running) return
+        running = true; finished = false; done = emptyList(); error = null
+        next(0)
     }
 
-    private fun go(i: VideoInfo, p: Plan, out: File, hevc: Boolean) {
+    private fun next(i: Int) {
+        if (!running) return
+        if (i >= queue.size) { running = false; finished = true; current = i; progress = 100; return }
+        current = i; progress = 0
+        val info = queue[i]
+        val out = File(Vault.compressedDir(getApplication()), "PC_${System.currentTimeMillis()}_$i.mp4")
+        currentOut = out
+        run(info, Compressor.plan(info), out, Compressor.hevcSupported(), i)
+    }
+
+    private fun run(info: VideoInfo, plan: Plan, out: File, hevc: Boolean, i: Int) {
         codec = if (hevc) "H.265 (HEVC)" else "H.264"
+        val fail = { e: Exception ->
+            if (hevc) run(info, plan, out, false, i)
+            else { out.delete(); error = "Skipped ${info.name}: ${e.message}"; next(i + 1) }
+        }
         try {
-            transformer = Compressor.start(getApplication(), i, p, out, hevc) { e ->
+            transformer = Compressor.start(getApplication(), info, plan, out, hevc) { e ->
                 h.removeCallbacks(poller)
-                if (e == null) { progress = 100; running = false; output = out }
-                else if (hevc) go(i, p, out, false)
-                else { running = false; error = "Compression failed: ${e.message}"; out.delete() }
+                if (e == null) finish(info, out, i) else fail(e)
             }
             h.removeCallbacks(poller); h.post(poller)
-        } catch (e: Exception) {
-            if (hevc) go(i, p, out, false) else { running = false; error = "Compression failed: ${e.message}" }
+        } catch (e: Exception) { fail(e) }
+    }
+
+    private fun finish(info: VideoInfo, out: File, i: Int) {
+        progress = 100
+        viewModelScope.launch {
+            val u = withContext(Dispatchers.IO) { Vault.saveToGallery(getApplication(), out, info.sizeBytes) }
+            if (running) { done = done + Done(info, out, u); next(i + 1) }
         }
     }
 
     fun cancel() {
         h.removeCallbacks(poller)
         try { transformer?.cancel() } catch (_: Exception) {}
-        running = false; progress = 0
-        currentOut?.delete()
+        running = false; progress = 0; finished = done.isNotEmpty()
+        currentOut?.takeIf { f -> done.none { it.file == f } }?.delete()
+    }
+
+    fun moveToVault(d: Done): Boolean {
+        val ctx = getApplication<Application>()
+        d.gallery?.let { try { ctx.contentResolver.delete(it, null, null) } catch (_: Exception) {} }
+        val ok = Vault.moveIn(ctx, d.file)
+        if (ok) done = done - d
+        return ok
     }
 
     fun reset() {
-        info = null; plan = null; output = null; progress = 0; error = null; originalGone = false; running = false
+        queue = emptyList(); done = emptyList(); current = 0; progress = 0
+        running = false; finished = false; error = null; originalsGone = false
     }
 
     override fun onCleared() { h.removeCallbacks(poller); try { transformer?.cancel() } catch (_: Exception) {} }
