@@ -13,6 +13,8 @@ import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -45,20 +47,21 @@ object Vault {
         return try { f.copyTo(d, true); f.delete(); true } catch (e: Exception) { false }
     }
 
-    fun saveToGallery(c: Context, f: File): Boolean {
-        if (Build.VERSION.SDK_INT < 29) return false
+    fun saveToGallery(c: Context, f: File, origBytes: Long = 0): Uri? {
+        if (Build.VERSION.SDK_INT < 29) return null
         return try {
             val v = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, f.name)
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/ProCompress")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/Compressor App")
                 put(MediaStore.Video.Media.IS_PENDING, 1)
             }
-            val u = c.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v) ?: return false
+            val u = c.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v) ?: return null
             c.contentResolver.openOutputStream(u)!!.use { o -> f.inputStream().use { it.copyTo(o) } }
             c.contentResolver.update(u, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
-            true
-        } catch (e: Exception) { false }
+            Tracker.add(c, f.name, u.toString(), f.absolutePath, origBytes, f.length())
+            u
+        } catch (e: Exception) { null }
     }
 
     fun deleteOriginal(c: Context, uri: Uri, launch: (IntentSender) -> Unit, done: (Boolean) -> Unit) {
@@ -87,5 +90,20 @@ object Vault {
                 .setAllowedAuthenticators(BIOMETRIC_STRONG or BIOMETRIC_WEAK)
                 .build()
         )
+    }
+}
+
+/** Local record of videos this app compressed and saved (name, gallery URI, file path, sizes, time). */
+object Tracker {
+    private fun p(c: Context) = c.getSharedPreferences("tracked", Context.MODE_PRIVATE)
+    fun add(c: Context, name: String, uri: String, path: String, orig: Long, comp: Long) {
+        val a = JSONArray(p(c).getString("items", "[]"))
+        a.put(JSONObject().put("name", name).put("uri", uri).put("path", path)
+            .put("orig", orig).put("comp", comp).put("time", System.currentTimeMillis()))
+        p(c).edit().putString("items", a.toString()).apply()
+    }
+    fun all(c: Context): List<JSONObject> {
+        val a = JSONArray(p(c).getString("items", "[]"))
+        return (0 until a.length()).map { a.getJSONObject(it) }
     }
 }
