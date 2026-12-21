@@ -102,7 +102,9 @@ fun CompressScreen(vm: CompressVM, act: MainActivity) {
             }
         }
         if (info != null && out != null) {
-            Text("Done! Final size: ${fmt(out.length())} (saved ${fmt((info.sizeBytes - out.length()).coerceAtLeast(0))})", fontWeight = FontWeight.Bold)
+            Text("Original: ${fmt(info.sizeBytes)}  →  Compressed: ${fmt(out.length())}", fontWeight = FontWeight.Bold)
+            Text("Saved ${fmt((info.sizeBytes - out.length()).coerceAtLeast(0))}", color = MaterialTheme.colorScheme.primary)
+            var saved by remember(out) { mutableStateOf(false) }
             Row(Modifier.fillMaxWidth().height(220.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Column(Modifier.weight(1f)) {
                     Text("Original", style = MaterialTheme.typography.labelMedium)
@@ -117,9 +119,10 @@ fun CompressScreen(vm: CompressVM, act: MainActivity) {
                 msg = if (Vault.moveIn(ctx, out)) "Moved to Vault. Open Locked Vault to watch it." else "Move failed."
                 vm.reset()
             }, modifier = Modifier.fillMaxWidth()) { Text("🔒 Move to Vault") }
-            OutlinedButton(onClick = {
-                msg = if (Vault.saveToGallery(ctx, out)) "Saved to Gallery (Movies/ProCompress)." else "Gallery save needs Android 10+."
-            }, modifier = Modifier.fillMaxWidth()) { Text("Save to Gallery") }
+            Button(enabled = !saved, onClick = {
+                if (Vault.saveToGallery(ctx, out, info.sizeBytes) != null) { saved = true; msg = "Saved to Gallery › Compressor App." }
+                else msg = "Gallery save needs Android 10+."
+            }, modifier = Modifier.fillMaxWidth()) { Text(if (saved) "✓ Saved to Gallery" else "Save to Gallery") }
             OutlinedButton(
                 onClick = {
                     Vault.deleteOriginal(ctx, info.uri, { delLauncher.launch(androidx.activity.result.IntentSenderRequest.Builder(it).build()) }) { ok ->
@@ -225,7 +228,7 @@ fun VaultContent(act: FragmentActivity) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = { playing = f }) { Text("Play") }
                             OutlinedButton(onClick = {
-                                if (Vault.saveToGallery(ctx, f)) { f.delete(); rev++; msg = "Restored to Gallery." } else msg = "Restore needs Android 10+."
+                                if (Vault.saveToGallery(ctx, f) != null) { f.delete(); rev++; msg = "Restored to Gallery." } else msg = "Restore needs Android 10+."
                             }) { Text("Restore") }
                             TextButton(onClick = { f.delete(); rev++ }) { Text("Delete") }
                         }
