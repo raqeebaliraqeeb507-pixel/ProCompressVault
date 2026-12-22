@@ -27,7 +27,7 @@ object AppState { var unlocked by mutableStateOf(false) }
 class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        StartAppSDK.init(this, \"211152866\", false)
+        StartAppSDK.init(this, "211152866", false)
         setContent {
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 Surface(Modifier.fillMaxSize()) { Root(this) }
