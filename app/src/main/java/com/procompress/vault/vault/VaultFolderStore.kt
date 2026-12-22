@@ -10,8 +10,11 @@ import java.util.UUID
 /** Connect to your existing cloud sync; receives the account-scoped folder metadata after every change. */
 fun interface VaultSyncHook { fun onIndexChanged(accountId: String, json: String) }
 
-data class VaultFolder(val id: String, val name: String)
+data class VaultFolder(val id: String, val name: String, val parentFolderId: String? = null)
 data class VaultVideo(val id: String, val folderId: String, val name: String, val mime: String, val size: Long)
+
+/** folderId used for items that sit directly in the vault root. */
+const val VAULT_ROOT_ITEMS = "imports"
 
 class VaultFolderStore(context: Context, private val accountId: String, private val sync: VaultSyncHook) {
     val root = File(context.filesDir, "vault").apply { mkdirs() }
@@ -23,7 +26,7 @@ class VaultFolderStore(context: Context, private val accountId: String, private 
         if (index.baseFile.exists()) {
             val o = JSONObject(String(index.readFully()))
             val f = o.getJSONArray("folders")
-            folders = List(f.length()) { f.getJSONObject(it).run { VaultFolder(getString("id"), getString("name")) } }
+            folders = List(f.length()) { f.getJSONObject(it).run { VaultFolder(getString("id"), getString("name"), optString("parentFolderId").ifEmpty { null }) } }
             val v = o.getJSONArray("videos")
             videos = List(v.length()) {
                 v.getJSONObject(it).run { VaultVideo(getString("id"), getString("folderId"), getString("name"), getString("mime"), getLong("size")) }
@@ -33,13 +36,28 @@ class VaultFolderStore(context: Context, private val accountId: String, private 
 
     fun file(v: VaultVideo) = File(root, "${v.folderId}/${v.id}.bin")
 
-    @Synchronized fun createFolder(name: String) { folders = folders + VaultFolder(UUID.randomUUID().toString(), name); save() }
+    @Synchronized fun createFolder(name: String, parentFolderId: String? = null) {
+        require(name.isNotBlank()) { "Folder name is empty" }
+        val parent = parentFolderId?.takeIf { p -> folders.any { it.id == p } }
+        folders = folders + VaultFolder(UUID.randomUUID().toString(), name.trim(), parent); save()
+    }
+
+    /** Folders from the root down to [id]; empty for the root. */
+    fun path(id: String?): List<VaultFolder> {
+        val out = mutableListOf<VaultFolder>()
+        var f = folders.find { it.id == id }
+        while (f != null && f !in out) { val cur = f; out.add(0, cur); f = folders.find { it.id == cur.parentFolderId } }
+        return out
+    }
     @Synchronized fun renameFolder(id: String, name: String) { folders = folders.map { if (it.id == id) it.copy(name = name) else it }; save() }
+    /** Child folders and items move up one level. Nothing inside is deleted. */
     @Synchronized fun deleteFolder(id: String) {
-        folders = folders.filter { it.id != id }
-        videos = videos.filter { it.folderId != id }
+        val folder = folders.find { it.id == id } ?: return
+        val parent = folder.parentFolderId
+        videos.filter { it.folderId == id }.forEach { move(it, parent ?: VAULT_ROOT_ITEMS) } // throws before the folder is removed
+        folders = folders.filter { it.id != id }.map { if (it.parentFolderId == id) it.copy(parentFolderId = parent) else it }
         save()
-        File(root, id).deleteRecursively()
+        File(root, id).delete() // only succeeds if the directory is empty
     }
     @Synchronized fun add(v: VaultVideo) { videos = videos + v; save() }
     @Synchronized fun remove(v: VaultVideo) { videos = videos.filter { it.id != v.id }; save(); file(v).delete() }
@@ -53,7 +71,7 @@ class VaultFolderStore(context: Context, private val accountId: String, private 
 
     private fun save() {
         val json = JSONObject()
-            .put("folders", JSONArray(folders.map { JSONObject().put("id", it.id).put("name", it.name) }))
+            .put("folders", JSONArray(folders.map { JSONObject().put("id", it.id).put("name", it.name).putOpt("parentFolderId", it.parentFolderId) }))
             .put("videos", JSONArray(videos.map {
                 JSONObject().put("id", it.id).put("folderId", it.folderId).put("name", it.name).put("mime", it.mime).put("size", it.size)
             })).toString()

@@ -57,7 +57,9 @@ class VaultCryptoStorage(private val context: Context, private val store: VaultF
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use {
             if (it.moveToFirst()) { name = it.getString(0) ?: name; if (!it.isNull(1)) expected = it.getLong(1) }
         }
-        var video = VaultVideo(UUID.randomUUID().toString(), folderId, name, context.contentResolver.getType(uri) ?: "application/octet-stream", 0)
+        var mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+        if (uri.scheme == "file") File(uri.path!!).let { name = it.name; expected = it.length(); if (it.extension == "mp4") mime = "video/mp4" }
+        var video = VaultVideo(UUID.randomUUID().toString(), folderId, name, mime, 0)
         val target = store.file(video).apply { parentFile!!.mkdirs() }
         val temp = File(target.path + ".tmp")
         try {

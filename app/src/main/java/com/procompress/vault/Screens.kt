@@ -4,7 +4,11 @@ import android.Manifest
 import android.app.Activity
 import android.app.Application
 import android.provider.OpenableColumns
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
@@ -246,10 +250,12 @@ fun VaultScreen(act: FragmentActivity) {
     }
 }
 
-class VaultVM(app: Application) : AndroidViewModel(app) {
+class VaultVM(app: Application, private val saved: SavedStateHandle) : AndroidViewModel(app) {
     private val store = VaultFolderStore(app, "local") { _, _ -> }
     private val crypto = VaultCryptoStorage(app, store)
     var items by mutableStateOf(store.videos); private set
+    var folders by mutableStateOf(store.folders); private set
+    var folderId by mutableStateOf(saved.get<String>("folder")?.takeIf { id -> store.folders.any { it.id == id } }); private set
     var msg by mutableStateOf<String?>(null)
     var busy by mutableStateOf(false); private set
     var removeAfter by mutableStateOf(false)
@@ -261,7 +267,7 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
         busy = true; msg = "Working…"
         viewModelScope.launch {
             msg = try { block() } catch (e: Exception) { "Failed: ${e.message}" }
-            items = store.videos; busy = false
+            items = store.videos; folders = store.folders; busy = false
         }
     }
 
@@ -270,15 +276,45 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
             ?.use { if (it.moveToFirst()) it.getString(0) else null }
     }.getOrNull() ?: "file"
 
+    fun openFolder(id: String?) { folderId = id; saved["folder"] = id; msg = null }
+    fun pathOf(id: String?) = (listOf("Vault") + store.path(id).map { it.name }).joinToString(" > ")
+    fun newFolder(name: String) {
+        val parent = folderId
+        work { withContext(Dispatchers.IO) { store.createFolder(name, parent) }; "Folder created." }
+    }
+    fun deleteFolder(f: VaultFolder) = work {
+        withContext(Dispatchers.IO) { store.deleteFolder(f.id) }; "Folder deleted. Its contents moved to ${pathOf(f.parentFolderId)}."
+    }
+    fun move(v: VaultVideo, target: String?) = work {
+        withContext(Dispatchers.IO) { store.move(v, target ?: VAULT_ROOT_ITEMS) }; "Moved to ${pathOf(target)}."
+    }
+
+    /** Encrypts videos moved in from Compress; each plain file is deleted only after its verified copy is saved. */
+    fun encryptPlain() {
+        val plain = Vault.plainFiles(getApplication())
+        if (plain.isEmpty() || busy) return
+        work {
+            var failed = 0
+            for (f in plain) {
+                try {
+                    withContext(Dispatchers.IO) { crypto.import(Uri.fromFile(f), VAULT_ROOT_ITEMS); f.delete() }
+                    items = store.videos
+                } catch (e: Exception) { failed++ }
+            }
+            if (failed == 0) "Encrypted ${plain.size} video(s) from Compress." else "$failed video(s) could not be encrypted and were kept."
+        }
+    }
+
     fun add(uris: List<Uri>) {
         if (uris.isEmpty()) return
         val remove = removeAfter
+        val target = folderId ?: VAULT_ROOT_ITEMS
         work {
             val errors = mutableListOf<String>()
             var kept = 0
             for (u in uris) {
                 try {
-                    withContext(Dispatchers.IO) { crypto.import(u, "imports") }
+                    withContext(Dispatchers.IO) { crypto.import(u, target) }
                     items = store.videos
                     if (remove) GalleryRemover.mediaUri(u)?.let { pending.add(it) } ?: kept++
                 } catch (e: Exception) { errors.add("${nameOf(u)}: ${e.message ?: "import failed"}") }
@@ -320,8 +356,24 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
     var photo by remember { mutableStateOf<File?>(null) }
     var deleting by remember { mutableStateOf<VaultVideo?>(null) }
     var sheet by remember { mutableStateOf(false) }
-    val files = remember(rev) { Vault.plainFiles(ctx).sortedByDescending { it.lastModified() } }
-    val total = files.size + vm.items.size
+    var naming by remember { mutableStateOf(false) }
+    var removing by remember { mutableStateOf<VaultFolder?>(null) }
+    var moving by remember { mutableStateOf<VaultVideo?>(null) }
+    val current = vm.folderId
+    val path = remember(vm.folders, current) {
+        generateSequence(vm.folders.find { it.id == current }) { c -> vm.folders.find { it.id == c.parentFolderId } }
+            .take(vm.folders.size).toList().reversed()
+    }
+    val ids = vm.folders.map { it.id }.toSet()
+    val subfolders = vm.folders.filter { it.parentFolderId == current }
+    val here = vm.items.filter { if (current == null) it.folderId !in ids else it.folderId == current }
+    val files = remember(rev, vm.items, vm.busy, current) {
+        if (current == null) Vault.plainFiles(ctx).sortedByDescending { it.lastModified() } else emptyList()
+    }
+    val total = subfolders.size + here.size + files.size
+    BackHandler(current != null) { vm.openFolder(path.lastOrNull()?.parentFolderId) }
+    LaunchedEffect(Unit) { vm.encryptPlain() }
+    fun closePlayer() { playing?.let { if (it.parentFile?.name == "vault_preview") it.delete() }; playing = null }
     val storagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         AppState.picking = false
         vm.msg = if (it) "Permission granted. Tap Restore again." else "Storage permission denied."
@@ -329,28 +381,49 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
 
     DisposableEffect(Unit) {
         act.window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
-        onDispose { act.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+        onDispose {
+            act.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            File(ctx.cacheDir, "vault_preview").deleteRecursively()
+        }
     }
 
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("🔓 $total private item(s)", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                Text("🔓 $total item(s) here", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                 OutlinedButton(onClick = { AppState.unlocked = false }) { Text("Lock") }
+            }
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                if (current != null) TextButton(onClick = { vm.openFolder(path.lastOrNull()?.parentFolderId) }) { Text("← Back") }
+                if (current == null) Text("Vault", fontWeight = FontWeight.Bold)
+                else TextButton(onClick = { vm.openFolder(null) }) { Text("Vault") }
+                path.forEach { f ->
+                    Text(" > ")
+                    if (f.id == current) Text(f.name, fontWeight = FontWeight.Bold)
+                    else TextButton(onClick = { vm.openFolder(f.id) }) { Text(f.name) }
+                }
             }
             if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             vm.msg?.takeIf { it.isNotEmpty() }?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
             if (total == 0) {
-                Text("Vault is empty.")
+                Text(if (current == null) "Vault is empty." else "This folder is empty.")
                 Button(onClick = { sheet = true }, enabled = !vm.busy) { Text("+ Add to Vault") }
             }
             LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 88.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(vm.items, key = { "e_" + it.id }) { v ->
+                items(subfolders, key = { "d_" + it.id }) { f ->
+                    Card(Modifier.fillMaxWidth().clickable { vm.openFolder(f.id) }) {
+                        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("📁 ${f.name}", Modifier.weight(1f), fontWeight = FontWeight.Bold, maxLines = 1)
+                            TextButton(onClick = { removing = f }, enabled = !vm.busy) { Text("Delete") }
+                        }
+                    }
+                }
+                items(here, key = { "e_" + it.id }) { v ->
                     Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(12.dp)) {
                             Text(v.name, fontWeight = FontWeight.Bold, maxLines = 1)
                             Text(fmt(v.size), style = MaterialTheme.typography.bodySmall)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (v.mime.startsWith("video/")) Button(onClick = { vm.open(v) { playing = it } }, enabled = !vm.busy) { Text("Play") }
                                 if (v.mime.startsWith("image/")) Button(onClick = { vm.open(v) { photo = it } }, enabled = !vm.busy) { Text("View") }
                                 OutlinedButton(enabled = !vm.busy, onClick = {
@@ -358,6 +431,7 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
                                         AppState.beginPick(); storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                                     } else vm.restore(v)
                                 }) { Text("Restore") }
+                                TextButton(onClick = { moving = v }, enabled = !vm.busy) { Text("Move to Folder") }
                                 TextButton(onClick = { deleting = v }, enabled = !vm.busy) { Text("Delete") }
                             }
                         }
@@ -388,7 +462,8 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
 
     if (sheet) ModalBottomSheet(onDismissRequest = { sheet = false }) {
         Column(Modifier.fillMaxWidth().padding(16.dp).navigationBarsPadding()) {
-            listOf("Photo" to "image/*", "Video" to "video/*", "File / Document" to "*/*").forEach { (label, type) ->
+            TextButton(onClick = { sheet = false; naming = true }, modifier = Modifier.fillMaxWidth()) { Text("New Folder") }
+            listOf("Add Photo" to "image/*", "Add Video" to "video/*", "Add File / Document" to "*/*").forEach { (label, type) ->
                 TextButton(onClick = { sheet = false; pick(arrayOf(type)) }, modifier = Modifier.fillMaxWidth()) { Text(label) }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -396,6 +471,31 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
                 Text("Remove originals from gallery after saving")
             }
         }
+    }
+    if (naming) {
+        var name by remember { mutableStateOf("") }
+        AlertDialog(onDismissRequest = { naming = false }, title = { Text("New folder") },
+            text = { OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true) },
+            confirmButton = { TextButton({ naming = false; vm.newFolder(name) }, enabled = name.isNotBlank() && !vm.busy) { Text("Create") } },
+            dismissButton = { TextButton({ naming = false }) { Text("Cancel") } })
+    }
+    removing?.let { f ->
+        AlertDialog(onDismissRequest = { removing = null }, title = { Text("Delete folder ${f.name}?") },
+            text = { Text("Its subfolders and items move to ${vm.pathOf(f.parentFolderId)}. Nothing inside is deleted.") },
+            confirmButton = { TextButton({ removing = null; vm.deleteFolder(f) }, enabled = !vm.busy) { Text("Delete folder") } },
+            dismissButton = { TextButton({ removing = null }) { Text("Cancel") } })
+    }
+    moving?.let { v ->
+        val from = v.folderId.takeIf { it in ids }
+        val targets = (listOf<String?>(null) + vm.folders.map { it.id }).filter { it != from }
+        AlertDialog(onDismissRequest = { moving = null }, title = { Text("Move to Folder") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    if (targets.isEmpty()) Text("No folders yet. Tap + and choose New Folder.")
+                    targets.forEach { id -> TextButton({ moving = null; vm.move(v, id) }) { Text(vm.pathOf(id)) } }
+                }
+            },
+            confirmButton = { TextButton({ moving = null }) { Text("Cancel") } })
     }
     deleting?.let { v ->
         AlertDialog(onDismissRequest = { deleting = null }, title = { Text("Delete ${v.name}?") },
@@ -412,11 +512,11 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
         }
     }
     playing?.let { f ->
-        Dialog(onDismissRequest = { playing = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Dialog(onDismissRequest = { closePlayer() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             Surface(Modifier.fillMaxSize()) {
                 Column(Modifier.fillMaxSize()) {
                     VideoPlayer(Uri.fromFile(f), false, Modifier.fillMaxWidth().weight(1f))
-                    Button(onClick = { playing = null }, modifier = Modifier.fillMaxWidth().padding(12.dp)) { Text("Close") }
+                    Button(onClick = { closePlayer() }, modifier = Modifier.fillMaxWidth().padding(12.dp)) { Text("Close") }
                 }
             }
         }
