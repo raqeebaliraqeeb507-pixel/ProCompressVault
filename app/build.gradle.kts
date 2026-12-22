@@ -25,7 +25,8 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures {
-        buildConfig = true compose = true }
+        buildConfig = true
+        compose = true }
     composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
     packaging { resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" } }
 }
