@@ -1,0 +1,63 @@
+package com.procompress.vault.vault
+
+import android.content.Context
+import android.util.AtomicFile
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+/** Connect to your existing cloud sync; receives the account-scoped folder metadata after every change. */
+fun interface VaultSyncHook { fun onIndexChanged(accountId: String, json: String) }
+
+data class VaultFolder(val id: String, val name: String)
+data class VaultVideo(val id: String, val folderId: String, val name: String, val mime: String, val size: Long)
+
+class VaultFolderStore(context: Context, private val accountId: String, private val sync: VaultSyncHook) {
+    val root = File(context.filesDir, "vault").apply { mkdirs() }
+    private val index = AtomicFile(File(root, "index_" + UUID.nameUUIDFromBytes(accountId.toByteArray()) + ".json"))
+    var folders = listOf<VaultFolder>(); private set
+    var videos = listOf<VaultVideo>(); private set
+
+    init {
+        if (index.baseFile.exists()) {
+            val o = JSONObject(String(index.readFully()))
+            val f = o.getJSONArray("folders")
+            folders = List(f.length()) { f.getJSONObject(it).run { VaultFolder(getString("id"), getString("name")) } }
+            val v = o.getJSONArray("videos")
+            videos = List(v.length()) {
+                v.getJSONObject(it).run { VaultVideo(getString("id"), getString("folderId"), getString("name"), getString("mime"), getLong("size")) }
+            }
+        }
+    }
+
+    fun file(v: VaultVideo) = File(root, "${v.folderId}/${v.id}.bin")
+
+    @Synchronized fun createFolder(name: String) { folders = folders + VaultFolder(UUID.randomUUID().toString(), name); save() }
+    @Synchronized fun renameFolder(id: String, name: String) { folders = folders.map { if (it.id == id) it.copy(name = name) else it }; save() }
+    @Synchronized fun deleteFolder(id: String) {
+        folders = folders.filter { it.id != id }
+        videos = videos.filter { it.folderId != id }
+        save()
+        File(root, id).deleteRecursively()
+    }
+    @Synchronized fun add(v: VaultVideo) { videos = videos + v; save() }
+    @Synchronized fun move(v: VaultVideo, folderId: String) {
+        val moved = v.copy(folderId = folderId)
+        file(moved).parentFile!!.mkdirs()
+        check(file(v).renameTo(file(moved))) { "Move failed" }
+        videos = videos.map { if (it.id == v.id) moved else it }
+        save()
+    }
+
+    private fun save() {
+        val json = JSONObject()
+            .put("folders", JSONArray(folders.map { JSONObject().put("id", it.id).put("name", it.name) }))
+            .put("videos", JSONArray(videos.map {
+                JSONObject().put("id", it.id).put("folderId", it.folderId).put("name", it.name).put("mime", it.mime).put("size", it.size)
+            })).toString()
+        val out = index.startWrite()
+        try { out.write(json.toByteArray()); index.finishWrite(out) } catch (e: Exception) { index.failWrite(out); throw e }
+        runCatching { sync.onIndexChanged(accountId, json) }
+    }
+}
