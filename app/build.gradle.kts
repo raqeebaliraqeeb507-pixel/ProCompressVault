@@ -6,6 +6,7 @@ android {
     namespace = "com.procompress.vault"
     compileSdk = 34
     defaultConfig {
+        buildConfigField("String", "STARTIO_APP_ID", "\"211152866\"")
         applicationId = "com.procompress.vault"
         minSdk = 26
         targetSdk = 34
@@ -28,6 +29,7 @@ android {
     packaging { resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" } }
 }
 dependencies {
+    implementation("com.startapp:inapp-sdk:5.1.0")
     implementation(platform("androidx.compose:compose-bom:2024.06.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")

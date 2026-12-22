@@ -1,4 +1,5 @@
 package com.procompress.vault
+import com.startapp.sdk.adsbase.StartAppSDK
 import androidx.compose.runtime.saveable.rememberSaveable
 
 import android.os.Bundle
@@ -26,6 +27,7 @@ object AppState { var unlocked by mutableStateOf(false) }
 class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        StartAppSDK.init(this, \"211152866\", false)
         setContent {
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 Surface(Modifier.fillMaxSize()) { Root(this) }

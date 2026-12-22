@@ -33,5 +33,6 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <meta-data android:name="com.startapp.sdk.APPLICATION_ID" android:value="211152866" />
     </application>
 </manifest>
