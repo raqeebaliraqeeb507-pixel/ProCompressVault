@@ -38,6 +38,12 @@ object Cloud {
         FirebaseAuth.getInstance(a).signInWithCredential(GoogleAuthProvider.getCredential(idToken, null)).await()
     }
 
+    suspend fun emailAuth(c: Context, email: String, password: String, create: Boolean) {
+        val auth = FirebaseAuth.getInstance(app(c) ?: throw IllegalStateException("Firebase is not configured"))
+        if (create) auth.createUserWithEmailAndPassword(email, password).await()
+        else auth.signInWithEmailAndPassword(email, password).await()
+    }
+
     fun signOut(c: Context) { app(c)?.let { FirebaseAuth.getInstance(it).signOut() } }
 
     private fun uid(c: Context) = app(c)?.let { FirebaseAuth.getInstance(it).currentUser?.uid }

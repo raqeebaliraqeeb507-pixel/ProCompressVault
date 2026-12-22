@@ -22,7 +22,12 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
 
-object AppState { var unlocked by mutableStateOf(false) }
+object AppState {
+    var unlocked by mutableStateOf(false)
+    var picking = false // true while a system picker or dialog we opened is on top
+    var pickStarted = 0L
+    fun beginPick() { picking = true; pickStarted = android.os.SystemClock.elapsedRealtime() }
+}
 
 class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -34,7 +39,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-    override fun onStop() { super.onStop(); AppState.unlocked = false }
+    override fun onStart() {
+        super.onStart()
+        if (AppState.picking && android.os.SystemClock.elapsedRealtime() - AppState.pickStarted > 120_000) AppState.unlocked = false
+    }
+    override fun onStop() { super.onStop(); if (!AppState.picking) AppState.unlocked = false }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -47,12 +56,15 @@ fun Root(act: MainActivity) {
     var profile by remember { mutableStateOf(Auth.profile(act)) }
     var authMsg by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var emailForm by remember { mutableStateOf(false) }
 
     fun go(s: String) {
         screen = s
         if (s != "vault") AppState.unlocked = false
         scope.launch { drawer.close() }
     }
+
+    if (emailForm) EmailDialog(act, onDone = { profile = it; authMsg = null; emailForm = false }, onClose = { emailForm = false })
 
     ModalNavigationDrawer(
         drawerState = drawer,
@@ -68,7 +80,8 @@ fun Root(act: MainActivity) {
                             busy = false
                         }
                     },
-                    onOut = { scope.launch { Auth.signOut(act); profile = null } })
+                    onOut = { scope.launch { Auth.signOut(act); profile = null } },
+                    onEmail = { authMsg = null; emailForm = true })
                 HorizontalDivider()
                 NavigationDrawerItem(label = { Text("🎬  Compress") }, selected = screen == "compress", onClick = { go("compress") })
                 NavigationDrawerItem(label = { Text("🔒  Locked Vault") }, selected = screen == "vault", onClick = { go("vault") })
@@ -94,7 +107,7 @@ fun Root(act: MainActivity) {
 }
 
 @Composable
-fun AccountHeader(p: Profile?, busy: Boolean, msg: String?, offline: Boolean, onIn: () -> Unit, onOut: () -> Unit) {
+fun AccountHeader(p: Profile?, busy: Boolean, msg: String?, offline: Boolean, onIn: () -> Unit, onOut: () -> Unit, onEmail: () -> Unit) {
     Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (p != null) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -114,10 +127,54 @@ fun AccountHeader(p: Profile?, busy: Boolean, msg: String?, offline: Boolean, on
         } else {
             Text("ProCompress Vault", style = MaterialTheme.typography.titleLarge)
             Button(onClick = onIn, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                Text(if (busy) "Signing in…" else "Sign in with Gmail")
+                Text(if (busy) "Signing in…" else "Sign in with Google")
             }
+            OutlinedButton(onClick = onEmail, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Email sign up / sign in") }
         }
-        if (offline) Text("Offline — sign-in and cloud paused", style = MaterialTheme.typography.bodySmall)
+        if (offline) Text("Offline — Google sign-in and cloud paused", style = MaterialTheme.typography.bodySmall)
         msg?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
     }
+}
+
+@Composable
+fun EmailDialog(act: MainActivity, onDone: (Profile) -> Unit, onClose: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val cloud = Cloud.configured(act)
+    var email by remember { mutableStateOf("") }
+    var pass by remember { mutableStateOf("") }
+    var create by remember { mutableStateOf(true) }
+    var local by remember { mutableStateOf(!cloud) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = { if (!busy) onClose() },
+        title = { Text(if (create) "Create account" else "Sign in") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(email, { email = it }, label = { Text("Email") }, singleLine = true)
+                OutlinedTextField(pass, { pass = it }, label = { Text("Password (6+ characters)") }, singleLine = true,
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
+                if (cloud) Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(local, { local = it }); Text("Offline account on this phone")
+                }
+                if (local) Text("Stored only on this phone. No cloud backup. Don't reuse your Gmail password.",
+                    style = MaterialTheme.typography.bodySmall)
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                TextButton(onClick = { create = !create; error = null }, enabled = !busy) {
+                    Text(if (create) "I already have an account" else "Create a new account")
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy, onClick = {
+                busy = true; error = null
+                scope.launch {
+                    Auth.emailAuth(act, email, pass, create, local)
+                        .onSuccess(onDone)
+                        .onFailure { error = it.message }
+                    busy = false
+                }
+            }) { Text(if (busy) "Please wait…" else if (create) "Sign up" else "Sign in") }
+        },
+        dismissButton = { TextButton(onClick = onClose, enabled = !busy) { Text("Cancel") } })
 }

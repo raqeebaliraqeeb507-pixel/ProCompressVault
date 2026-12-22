@@ -42,6 +42,7 @@ class VaultFolderStore(context: Context, private val accountId: String, private 
         File(root, id).deleteRecursively()
     }
     @Synchronized fun add(v: VaultVideo) { videos = videos + v; save() }
+    @Synchronized fun remove(v: VaultVideo) { videos = videos.filter { it.id != v.id }; save(); file(v).delete() }
     @Synchronized fun move(v: VaultVideo, folderId: String) {
         val moved = v.copy(folderId = folderId)
         file(moved).parentFile!!.mkdirs()

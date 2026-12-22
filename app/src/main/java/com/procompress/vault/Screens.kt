@@ -1,6 +1,16 @@
 package com.procompress.vault
 
+import android.Manifest
 import android.app.Activity
+import android.app.Application
+import android.provider.OpenableColumns
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import coil.compose.AsyncImage
+import com.procompress.vault.vault.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import android.content.Context
 import android.content.IntentSender
 import android.os.Build
@@ -200,6 +210,20 @@ fun VaultScreen(act: FragmentActivity) {
     var first by remember { mutableStateOf<String?>(null) }
     var err by remember { mutableStateOf<String?>(null) }
     val bioOk = Vault.canBio(ctx)
+    // Registered above the lock gate so a result still arrives if the vault re-locks.
+    val vm: VaultVM = viewModel()
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
+        AppState.picking = false; vm.add(it)
+    }
+    val deleter = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
+        AppState.picking = false; vm.onDeleteResult(it.resultCode == Activity.RESULT_OK)
+    }
+    LaunchedEffect(vm.deleteRequest) {
+        vm.deleteRequest?.let {
+            vm.deleteRequest = null; AppState.beginPick()
+            deleter.launch(IntentSenderRequest.Builder(it).build())
+        }
+    }
 
     if (!hasPin) {
         PinPad(if (first == null) "Create a 4-digit PIN" else "Confirm your PIN", err, null) { p ->
@@ -214,45 +238,176 @@ fun VaultScreen(act: FragmentActivity) {
             if (Vault.check(ctx, p)) { AppState.unlocked = true; err = null } else err = "Wrong PIN"
         }
     } else {
-        VaultContent(act)
+        VaultContent(act, vm) { types ->
+            AppState.beginPick()
+            try { picker.launch(types) }
+            catch (e: Exception) { AppState.picking = false; vm.msg = "No file picker available: ${e.message}" }
+        }
     }
 }
 
+class VaultVM(app: Application) : AndroidViewModel(app) {
+    private val store = VaultFolderStore(app, "local") { _, _ -> }
+    private val crypto = VaultCryptoStorage(app, store)
+    var items by mutableStateOf(store.videos); private set
+    var msg by mutableStateOf<String?>(null)
+    var busy by mutableStateOf(false); private set
+    var removeAfter by mutableStateOf(false)
+    var deleteRequest by mutableStateOf<IntentSender?>(null)
+    private val pending = mutableListOf<Uri>()
+
+    private fun work(block: suspend () -> String) {
+        if (busy) return
+        busy = true; msg = "Working…"
+        viewModelScope.launch {
+            msg = try { block() } catch (e: Exception) { "Failed: ${e.message}" }
+            items = store.videos; busy = false
+        }
+    }
+
+    private fun nameOf(u: Uri) = runCatching {
+        getApplication<Application>().contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null }
+    }.getOrNull() ?: "file"
+
+    fun add(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val remove = removeAfter
+        work {
+            val errors = mutableListOf<String>()
+            var kept = 0
+            for (u in uris) {
+                try {
+                    withContext(Dispatchers.IO) { crypto.import(u, "imports") }
+                    items = store.videos
+                    if (remove) GalleryRemover.mediaUri(u)?.let { pending.add(it) } ?: kept++
+                } catch (e: Exception) { errors.add("${nameOf(u)}: ${e.message ?: "import failed"}") }
+            }
+            val summary = "Added ${uris.size - errors.size} of ${uris.size}." +
+                (if (kept > 0) " Delete $kept original(s) yourself." else "") +
+                errors.joinToString("") { "\nCould not import $it" }
+            removePending(summary)
+        }
+    }
+
+    private fun removePending(ok: String): String = try {
+        deleteRequest = GalleryRemover.remove(getApplication(), pending); ok
+    } catch (e: Exception) { pending.clear(); "$ok\nOriginals remain: ${e.message}" }
+
+    fun onDeleteResult(ok: Boolean) {
+        if (ok && Build.VERSION.SDK_INT < 30) { msg = removePending("Originals removed."); return }
+        pending.clear()
+        msg = if (ok) "Originals removed from gallery." else "Saved in vault. Originals were kept."
+    }
+
+    fun delete(v: VaultVideo) = work { withContext(Dispatchers.IO) { store.remove(v) }; "Deleted." }
+    fun restore(v: VaultVideo) = work { withContext(Dispatchers.IO) { crypto.restore(v) }; "Restored a copy of ${v.name}." }
+    fun open(v: VaultVideo, onReady: (File) -> Unit) = work {
+        val out = withContext(Dispatchers.IO) {
+            val dir = File(getApplication<Application>().cacheDir, "vault_preview").apply { deleteRecursively(); mkdirs() }
+            File(dir, v.id).also { f -> f.outputStream().use { crypto.decrypt(store.file(v), it) } }
+        }
+        onReady(out); ""
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun VaultContent(act: FragmentActivity) {
+fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Unit) {
     val ctx = LocalContext.current
     var rev by remember { mutableIntStateOf(0) }
     var playing by remember { mutableStateOf<File?>(null) }
-    var msg by remember { mutableStateOf<String?>(null) }
-    val files = remember(rev) { Vault.dir(ctx).listFiles().orEmpty().filter { it.isFile }.sortedByDescending { it.lastModified() } }
+    var photo by remember { mutableStateOf<File?>(null) }
+    var deleting by remember { mutableStateOf<VaultVideo?>(null) }
+    var sheet by remember { mutableStateOf(false) }
+    val files = remember(rev) { Vault.plainFiles(ctx).sortedByDescending { it.lastModified() } }
+    val total = files.size + vm.items.size
+    val storagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        AppState.picking = false
+        vm.msg = if (it) "Permission granted. Tap Restore again." else "Storage permission denied."
+    }
 
     DisposableEffect(Unit) {
         act.window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         onDispose { act.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
     }
 
-    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("🔓 ${files.size} private video(s)", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            OutlinedButton(onClick = { AppState.unlocked = false }) { Text("Lock") }
-        }
-        msg?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
-        if (files.isEmpty()) Text("Vault is empty. Compress a video, then tap \"Move to Vault\".")
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(files, key = { it.name }) { f ->
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp)) {
-                        Text(f.name, fontWeight = FontWeight.Bold, maxLines = 1)
-                        Text(fmt(f.length()), style = MaterialTheme.typography.bodySmall)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { playing = f }) { Text("Play") }
-                            OutlinedButton(onClick = {
-                                if (Vault.saveToGallery(ctx, f) != null) { f.delete(); rev++; msg = "Restored to Gallery." } else msg = "Restore needs Android 10+."
-                            }) { Text("Restore") }
-                            TextButton(onClick = { f.delete(); rev++ }) { Text("Delete") }
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("🔓 $total private item(s)", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                OutlinedButton(onClick = { AppState.unlocked = false }) { Text("Lock") }
+            }
+            if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            vm.msg?.takeIf { it.isNotEmpty() }?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
+            if (total == 0) {
+                Text("Vault is empty.")
+                Button(onClick = { sheet = true }, enabled = !vm.busy) { Text("+ Add to Vault") }
+            }
+            LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 88.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(vm.items, key = { "e_" + it.id }) { v ->
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp)) {
+                            Text(v.name, fontWeight = FontWeight.Bold, maxLines = 1)
+                            Text(fmt(v.size), style = MaterialTheme.typography.bodySmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (v.mime.startsWith("video/")) Button(onClick = { vm.open(v) { playing = it } }, enabled = !vm.busy) { Text("Play") }
+                                if (v.mime.startsWith("image/")) Button(onClick = { vm.open(v) { photo = it } }, enabled = !vm.busy) { Text("View") }
+                                OutlinedButton(enabled = !vm.busy, onClick = {
+                                    if (Build.VERSION.SDK_INT < 29 && ctx.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                                        AppState.beginPick(); storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                                    } else vm.restore(v)
+                                }) { Text("Restore") }
+                                TextButton(onClick = { deleting = v }, enabled = !vm.busy) { Text("Delete") }
+                            }
                         }
                     }
                 }
+                items(files, key = { "p_" + it.name }) { f ->
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp)) {
+                            Text(f.name, fontWeight = FontWeight.Bold, maxLines = 1)
+                            Text(fmt(f.length()), style = MaterialTheme.typography.bodySmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = { playing = f }) { Text("Play") }
+                                OutlinedButton(onClick = {
+                                    if (Vault.saveToGallery(ctx, f) != null) { f.delete(); rev++; vm.msg = "Restored to Gallery." } else vm.msg = "Restore needs Android 10+."
+                                }) { Text("Restore") }
+                                TextButton(onClick = { f.delete(); rev++ }) { Text("Delete") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        FloatingActionButton(
+            onClick = { if (vm.busy) vm.msg = "Please wait for the current task." else sheet = true },
+            modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)
+        ) { Text("+", style = MaterialTheme.typography.headlineMedium) }
+    }
+
+    if (sheet) ModalBottomSheet(onDismissRequest = { sheet = false }) {
+        Column(Modifier.fillMaxWidth().padding(16.dp).navigationBarsPadding()) {
+            listOf("Photo" to "image/*", "Video" to "video/*", "File / Document" to "*/*").forEach { (label, type) ->
+                TextButton(onClick = { sheet = false; pick(arrayOf(type)) }, modifier = Modifier.fillMaxWidth()) { Text(label) }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(vm.removeAfter, { vm.removeAfter = it })
+                Text("Remove originals from gallery after saving")
+            }
+        }
+    }
+    deleting?.let { v ->
+        AlertDialog(onDismissRequest = { deleting = null }, title = { Text("Delete ${v.name}?") },
+            text = { Text("This permanently deletes the vault copy.") },
+            confirmButton = { TextButton({ deleting = null; vm.delete(v) }) { Text("Delete") } },
+            dismissButton = { TextButton({ deleting = null }) { Text("Cancel") } })
+    }
+    photo?.let { f ->
+        Dialog(onDismissRequest = { photo = null; f.delete() }) {
+            Column {
+                AsyncImage(model = f, contentDescription = null, modifier = Modifier.fillMaxWidth().height(420.dp))
+                Button(onClick = { photo = null; f.delete() }, modifier = Modifier.fillMaxWidth()) { Text("Close") }
             }
         }
     }
@@ -275,7 +430,7 @@ fun CloudScreen(profile: Profile?) {
     val scope = rememberCoroutineScope()
     if (profile == null) {
         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-            Text("Open the side menu and tap \"Sign in with Gmail\" to use Cloud backup.")
+            Text("Open the side menu and sign in to use Cloud backup.")
         }
         return
     }
@@ -294,7 +449,7 @@ fun CloudScreen(profile: Profile?) {
     }
     LaunchedEffect(profile) { refresh() }
     val local = remember(rev) {
-        (Vault.compressedDir(ctx).listFiles().orEmpty().toList() + Vault.dir(ctx).listFiles().orEmpty().toList())
+        (Vault.compressedDir(ctx).listFiles().orEmpty().toList() + Vault.plainFiles(ctx))
             .filter { it.isFile }.sortedByDescending { it.lastModified() }
     }
     val cloudNames = cloud.map { it.name }.toSet()

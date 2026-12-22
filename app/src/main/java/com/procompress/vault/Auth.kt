@@ -4,6 +4,20 @@ import android.app.Activity
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.util.Patterns
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.NoCredentialException
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.auth.FirebaseAuthException
+import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
+import com.google.firebase.auth.FirebaseAuthInvalidUserException
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
+import com.google.firebase.auth.FirebaseAuthWeakPasswordException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.security.SecureRandom
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
@@ -28,12 +42,61 @@ object Auth {
         return cm.getNetworkCapabilities(n)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
     }
 
+    private fun hash(password: String, salt: String) =
+        SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            .generateSecret(PBEKeySpec(password.toCharArray(), salt.toByteArray(), 120_000, 256))
+            .encoded.joinToString("") { "%02x".format(it) }
+
+    private fun localAuth(c: Context, email: String, password: String, create: Boolean) {
+        val p = c.getSharedPreferences("accounts", Context.MODE_PRIVATE)
+        val saved = p.getString(email, null)
+        if (create) {
+            require(saved == null) { "An account with this email already exists. Sign in instead." }
+            val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
+            check(p.edit().putString(email, "$salt:${hash(password, salt)}").commit()) { "Could not save the account." }
+        } else {
+            requireNotNull(saved) { "No offline account for this email on this phone. Create one first." }
+            val (salt, expected) = saved.split(":")
+            require(hash(password, salt) == expected) { "Wrong password." }
+        }
+    }
+
+    suspend fun emailAuth(c: Context, rawEmail: String, password: String, create: Boolean, local: Boolean): Result<Profile> {
+        val email = rawEmail.trim().lowercase()
+        fun fail(m: String) = Result.failure<Profile>(Exception(m))
+        if (!Patterns.EMAIL_ADDRESS.matcher(email).matches()) return fail("Enter a valid email address.")
+        if (password.length < 6) return fail("Weak password: use at least 6 characters.")
+        if (!local && !online(c)) return fail("You're offline. Connect, or use an offline account.")
+        return try {
+            if (local) withContext(Dispatchers.Default) { localAuth(c, email, password, create) }
+            else Cloud.emailAuth(c, email, password, create)
+            val p = Profile(email.substringBefore('@'), email, null)
+            prefs(c).edit().putString("name", p.name).putString("email", p.email).remove("avatar").apply()
+            Result.success(p)
+        } catch (e: Exception) {
+            fail(when (e) {
+                is FirebaseAuthWeakPasswordException -> "Weak password: ${e.reason ?: "choose a stronger one."}"
+                is FirebaseAuthUserCollisionException -> "An account with this email already exists. Sign in instead."
+                is FirebaseAuthInvalidUserException -> "No active account found for this email."
+                is FirebaseAuthInvalidCredentialsException -> "Wrong email or password."
+                is FirebaseNetworkException -> "Network error. Check your connection and try again."
+                is FirebaseAuthException ->
+                    if (e.errorCode == "ERROR_OPERATION_NOT_ALLOWED") "Email/Password sign-in is disabled in the Firebase console."
+                    else e.message ?: "Sign-in failed."
+                else -> e.message ?: "Sign-in failed."
+            })
+        }
+    }
+
     suspend fun signIn(act: Activity): Result<Profile> {
         if (!online(act)) return Result.failure(Exception("You're offline. Connect to the internet to sign in."))
+        val clientId = act.getString(R.string.default_web_client_id)
+        if (clientId.startsWith("REPLACE_ME"))
+            return Result.failure(Exception("Google Sign-In isn't set up in this build. Use email sign up instead."))
         return try {
             val opt = GetGoogleIdOption.Builder()
                 .setFilterByAuthorizedAccounts(false)
-                .setServerClientId(act.getString(R.string.default_web_client_id))
+                .setServerClientId(clientId)
                 .build()
             val res = CredentialManager.create(act)
                 .getCredential(act, GetCredentialRequest.Builder().addCredentialOption(opt).build())
@@ -46,7 +109,12 @@ object Auth {
                 Result.success(p)
             } else Result.failure(Exception("Unsupported credential type"))
         } catch (e: Exception) {
-            Result.failure(Exception(e.message ?: "Sign-in cancelled"))
+            val setup = "Check that this APK's SHA-1 and the Web client ID are registered, or use email sign up."
+            Result.failure(Exception(when (e) {
+                is NoCredentialException -> "No Google account available. Add one in Android Settings. $setup"
+                is GetCredentialCancellationException -> "Google sign-in was cancelled. If you didn't cancel: $setup"
+                else -> "Google sign-in failed: ${e.message}. $setup"
+            }))
         }
     }
 

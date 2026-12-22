@@ -52,12 +52,12 @@ class VaultCryptoStorage(private val context: Context, private val store: VaultF
 
     /** Returns only after the encrypted copy decrypts to the same byte count and SHA-256 as the source. */
     fun import(uri: Uri, folderId: String): VaultVideo {
-        var name = "video.mp4"
+        var name = "file"
         var expected = -1L
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use {
             if (it.moveToFirst()) { name = it.getString(0) ?: name; if (!it.isNull(1)) expected = it.getLong(1) }
         }
-        var video = VaultVideo(UUID.randomUUID().toString(), folderId, name, context.contentResolver.getType(uri) ?: "video/mp4", 0)
+        var video = VaultVideo(UUID.randomUUID().toString(), folderId, name, context.contentResolver.getType(uri) ?: "application/octet-stream", 0)
         val target = store.file(video).apply { parentFile!!.mkdirs() }
         val temp = File(target.path + ".tmp")
         try {
@@ -118,20 +118,32 @@ class VaultCryptoStorage(private val context: Context, private val store: VaultF
 
     fun restore(v: VaultVideo) {
         val resolver = context.contentResolver
+        val kind = v.mime.substringBefore('/')
+        val dirName = when (kind) {
+            "image" -> Environment.DIRECTORY_PICTURES
+            "video" -> Environment.DIRECTORY_MOVIES
+            else -> Environment.DIRECTORY_DOWNLOADS
+        }
         if (Build.VERSION.SDK_INT >= 29) {
             val values = ContentValues().apply {
-                put(MediaStore.Video.Media.DISPLAY_NAME, v.name)
-                put(MediaStore.Video.Media.MIME_TYPE, v.mime)
-                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/ProCompressVault")
-                put(MediaStore.Video.Media.IS_PENDING, 1)
+                put(MediaStore.MediaColumns.DISPLAY_NAME, v.name)
+                put(MediaStore.MediaColumns.MIME_TYPE, v.mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "$dirName/ProCompressVault")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
-            val uri = resolver.insert(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)!!
+            val volume = MediaStore.VOLUME_EXTERNAL_PRIMARY
+            val collection = when (kind) {
+                "image" -> MediaStore.Images.Media.getContentUri(volume)
+                "video" -> MediaStore.Video.Media.getContentUri(volume)
+                else -> MediaStore.Downloads.getContentUri(volume)
+            }
+            val uri = resolver.insert(collection, values)!!
             try {
                 resolver.openOutputStream(uri)!!.use { decrypt(store.file(v), it) }
             } catch (e: Exception) { resolver.delete(uri, null, null); throw e }
-            resolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
+            resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
         } else {
-            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "ProCompressVault").apply { mkdirs() }
+            val dir = File(Environment.getExternalStoragePublicDirectory(dirName), "ProCompressVault").apply { mkdirs() }
             val file = File(dir, "${System.currentTimeMillis()}_${v.name}")
             try { file.outputStream().use { decrypt(store.file(v), it) } } catch (e: Exception) { file.delete(); throw e }
             MediaScannerConnection.scanFile(context, arrayOf(file.path), arrayOf(v.mime), null)

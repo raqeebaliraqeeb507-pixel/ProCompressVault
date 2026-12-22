@@ -15,7 +15,12 @@ object GalleryRemover {
         if (uri.authority != "com.android.providers.media.documents") return null
         val parts = DocumentsContract.getDocumentId(uri).split(":")
         val id = parts.getOrNull(1)?.toLongOrNull() ?: return null
-        return if (parts[0] == "video") ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id) else null
+        val base = when (parts[0]) {
+            "video" -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            "image" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            else -> return null
+        }
+        return ContentUris.withAppendedId(base, id)
     }
 
     /** Returns a system dialog to launch, or null when finished. Handled URIs are removed from [pending]. */
