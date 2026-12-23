@@ -80,7 +80,7 @@ fun Root(act: MainActivity) {
                             busy = false
                         }
                     },
-                    onOut = { scope.launch { Auth.signOut(act); profile = null } },
+                    onOut = { scope.launch { Auth.signOut(act); profile = null; authMsg = null } },
                     onEmail = { authMsg = null; emailForm = true })
                 HorizontalDivider()
                 NavigationDrawerItem(label = { Text("🎬  Compress") }, selected = screen == "compress", onClick = { go("compress") })
@@ -123,11 +123,21 @@ fun AccountHeader(p: Profile?, busy: Boolean, msg: String?, offline: Boolean, on
                     Text(p.email, style = MaterialTheme.typography.bodySmall, maxLines = 1)
                 }
             }
-            TextButton(onClick = onOut) { Text("Sign out") }
+            p.idToken?.let { token ->
+                Text("ID token", style = MaterialTheme.typography.labelMedium)
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    Text(token, style = MaterialTheme.typography.bodySmall, maxLines = 3,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onIn, enabled = !busy) { Text(if (busy) "Please wait…" else "Switch") }
+                TextButton(onClick = onOut, enabled = !busy) { Text("Disconnect") }
+            }
         } else {
             Text("ProCompress Vault", style = MaterialTheme.typography.titleLarge)
             Button(onClick = onIn, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                Text(if (busy) "Signing in…" else "Sign in with Google")
+                Text(if (busy) "Signing in…" else "Sign up with Gmail")
             }
             OutlinedButton(onClick = onEmail, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Email sign up / sign in") }
         }

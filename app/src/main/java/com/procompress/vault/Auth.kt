@@ -1,6 +1,16 @@
 package com.procompress.vault
 
 import android.app.Activity
+import android.os.Build
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
+import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
+import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -22,10 +32,10 @@ import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
-import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 
-data class Profile(val name: String, val email: String, val avatar: String?)
+data class Profile(val name: String, val email: String, val avatar: String?, val idToken: String? = null)
 
 object Auth {
     private fun prefs(c: Context) = c.getSharedPreferences("auth", Context.MODE_PRIVATE)
@@ -33,7 +43,7 @@ object Auth {
     fun profile(c: Context): Profile? {
         val p = prefs(c)
         val e = p.getString("email", null) ?: return null
-        return Profile(p.getString("name", e) ?: e, e, p.getString("avatar", null))
+        return Profile(p.getString("name", e) ?: e, e, p.getString("avatar", null), p.getString("idToken", null))
     }
 
     fun online(c: Context): Boolean {
@@ -71,7 +81,7 @@ object Auth {
             if (local) withContext(Dispatchers.Default) { localAuth(c, email, password, create) }
             else Cloud.emailAuth(c, email, password, create)
             val p = Profile(email.substringBefore('@'), email, null)
-            prefs(c).edit().putString("name", p.name).putString("email", p.email).remove("avatar").apply()
+            prefs(c).edit().putString("name", p.name).putString("email", p.email).remove("avatar").remove("idToken").apply()
             Result.success(p)
         } catch (e: Exception) {
             fail(when (e) {
@@ -88,23 +98,48 @@ object Auth {
         }
     }
 
-    suspend fun signIn(act: Activity): Result<Profile> {
+    /** null = verified, otherwise the message to show. */
+    private suspend fun verifyUser(act: FragmentActivity): String? {
+        // Android 9/10 (API 28-29) don't support STRONG together with DEVICE_CREDENTIAL.
+        val allowed = DEVICE_CREDENTIAL or
+            if (Build.VERSION.SDK_INT in 28..29) BIOMETRIC_WEAK else BIOMETRIC_STRONG
+        if (BiometricManager.from(act).canAuthenticate(allowed) != BiometricManager.BIOMETRIC_SUCCESS)
+            return "Set up a screen lock (PIN or fingerprint) in Android Settings first."
+        return suspendCancellableCoroutine { cont ->
+            val prompt = BiometricPrompt(act, ContextCompat.getMainExecutor(act),
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        if (cont.isActive) cont.resume(null)
+                    }
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        if (cont.isActive) cont.resume("Verification failed: $errString")
+                    }
+                })
+            cont.invokeOnCancellation { prompt.cancelAuthentication() }
+            prompt.authenticate(BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Verify it's you")
+                .setSubtitle("Unlock to connect your Google account")
+                .setAllowedAuthenticators(allowed)
+                .build())
+        }
+    }
+
+    suspend fun signIn(act: FragmentActivity): Result<Profile> {
         if (!online(act)) return Result.failure(Exception("You're offline. Connect to the internet to sign in."))
-        val clientId = act.getString(R.string.default_web_client_id)
-        if (clientId.startsWith("REPLACE_ME"))
+        val clientId = act.getString(R.string.default_web_client_id).trim()
+        if (clientId.isEmpty() || clientId.startsWith("REPLACE_ME"))
             return Result.failure(Exception("Google Sign-In isn't set up in this build. Use email sign up instead."))
         return try {
-            val opt = GetGoogleIdOption.Builder()
-                .setFilterByAuthorizedAccounts(false)
-                .setServerClientId(clientId)
-                .build()
+            verifyUser(act)?.let { return Result.failure(Exception(it)) }
+            val opt = GetSignInWithGoogleOption.Builder(clientId).build()
             val res = CredentialManager.create(act)
                 .getCredential(act, GetCredentialRequest.Builder().addCredentialOption(opt).build())
             val cred = res.credential
             if (cred is CustomCredential && cred.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val g = GoogleIdTokenCredential.createFrom(cred.data)
-                val p = Profile(g.displayName ?: g.id.substringBefore('@'), g.id, g.profilePictureUri?.toString())
-                prefs(act).edit().putString("name", p.name).putString("email", p.email).putString("avatar", p.avatar).apply()
+                val p = Profile(g.displayName ?: g.id.substringBefore('@'), g.id, g.profilePictureUri?.toString(), g.idToken)
+                prefs(act).edit().putString("name", p.name).putString("email", p.email).putString("avatar", p.avatar).putString("idToken", p.idToken).apply()
+                try { Cloud.signOut(act) } catch (_: Exception) {} // drop the previous account
                 try { Cloud.firebaseSignIn(act, g.idToken) } catch (_: Exception) {}
                 Result.success(p)
             } else Result.failure(Exception("Unsupported credential type"))
