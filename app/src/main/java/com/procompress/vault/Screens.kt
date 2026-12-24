@@ -46,20 +46,28 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.fragment.app.FragmentActivity
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.launch
 import java.io.File
 
 @Composable
-fun VideoPlayer(uri: Uri, muted: Boolean, modifier: Modifier = Modifier) {
+fun VideoPlayer(uri: Uri, muted: Boolean, modifier: Modifier = Modifier, autoPlay: Boolean = false, onEnded: () -> Unit = {}) {
+    val ended by rememberUpdatedState(onEnded)
     val ctx = LocalContext.current
     val player = remember(uri, muted) {
         ExoPlayer.Builder(ctx).build().apply {
-            setMediaItem(MediaItem.fromUri(uri)); volume = if (muted) 0f else 1f; prepare()
+            setMediaItem(MediaItem.fromUri(uri)); volume = if (muted) 0f else 1f; playWhenReady = autoPlay; prepare()
         }
     }
-    DisposableEffect(player) { onDispose { player.release() } }
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) { if (state == Player.STATE_ENDED) ended() }
+        }
+        player.addListener(listener)
+        onDispose { player.removeListener(listener); player.release() }
+    }
     AndroidView(factory = { PlayerView(it).apply { this.player = player } }, update = { it.player = player }, modifier = modifier)
 }
 
@@ -340,6 +348,7 @@ class VaultVM(app: Application, private val saved: SavedStateHandle) : AndroidVi
     fun restore(v: VaultVideo) = work { withContext(Dispatchers.IO) { crypto.restore(v) }; "Restored a copy of ${v.name}." }
     fun open(v: VaultVideo, onReady: (File) -> Unit) = work {
         val out = withContext(Dispatchers.IO) {
+            if (v.mime.startsWith("video/")) return@withContext crypto.playable(v)
             val dir = File(getApplication<Application>().cacheDir, "vault_preview").apply { deleteRecursively(); mkdirs() }
             File(dir, v.id).also { f -> f.outputStream().use { crypto.decrypt(store.file(v), it) } }
         }
@@ -354,6 +363,8 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
     var rev by remember { mutableIntStateOf(0) }
     var playing by remember { mutableStateOf<File?>(null) }
     var photo by remember { mutableStateOf<File?>(null) }
+    var playlist by remember { mutableStateOf<List<VaultVideo>>(emptyList()) }
+    var index by remember { mutableIntStateOf(0) }
     var deleting by remember { mutableStateOf<VaultVideo?>(null) }
     var sheet by remember { mutableStateOf(false) }
     var naming by remember { mutableStateOf(false) }
@@ -374,6 +385,10 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
     BackHandler(current != null) { vm.openFolder(path.lastOrNull()?.parentFolderId) }
     LaunchedEffect(Unit) { vm.encryptPlain() }
     fun closePlayer() { playing?.let { if (it.parentFile?.name == "vault_preview") it.delete() }; playing = null }
+    fun playAt(i: Int) {
+        val v = playlist.getOrNull(i) ?: return
+        vm.open(v) { if (playing != null) { index = i; playing = it } }
+    }
     val storagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         AppState.picking = false
         vm.msg = if (it) "Permission granted. Tap Restore again." else "Storage permission denied."
@@ -424,7 +439,10 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
                             Text(v.name, fontWeight = FontWeight.Bold, maxLines = 1)
                             Text(fmt(v.size), style = MaterialTheme.typography.bodySmall)
                             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (v.mime.startsWith("video/")) Button(onClick = { vm.open(v) { playing = it } }, enabled = !vm.busy) { Text("Play") }
+                                if (v.mime.startsWith("video/")) Button(onClick = {
+                                    val list = here.filter { it.mime.startsWith("video/") }
+                                    vm.open(v) { playlist = list; index = list.indexOf(v); playing = it }
+                                }, enabled = !vm.busy) { Text("Play") }
                                 if (v.mime.startsWith("image/")) Button(onClick = { vm.open(v) { photo = it } }, enabled = !vm.busy) { Text("View") }
                                 OutlinedButton(enabled = !vm.busy, onClick = {
                                     if (Build.VERSION.SDK_INT < 29 && ctx.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -443,7 +461,7 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
                             Text(f.name, fontWeight = FontWeight.Bold, maxLines = 1)
                             Text(fmt(f.length()), style = MaterialTheme.typography.bodySmall)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = { playing = f }) { Text("Play") }
+                                Button(onClick = { playlist = emptyList(); playing = f }) { Text("Play") }
                                 OutlinedButton(onClick = {
                                     if (Vault.saveToGallery(ctx, f) != null) { f.delete(); rev++; vm.msg = "Restored to Gallery." } else vm.msg = "Restore needs Android 10+."
                                 }) { Text("Restore") }
@@ -515,7 +533,12 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
         Dialog(onDismissRequest = { closePlayer() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             Surface(Modifier.fillMaxSize()) {
                 Column(Modifier.fillMaxSize()) {
-                    VideoPlayer(Uri.fromFile(f), false, Modifier.fillMaxWidth().weight(1f))
+                    VideoPlayer(Uri.fromFile(f), false, Modifier.fillMaxWidth().weight(1f), autoPlay = true) { playAt(index + 1) }
+                    if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if (playlist.size > 1) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        OutlinedButton(onClick = { playAt(index - 1) }, enabled = !vm.busy && index > 0, modifier = Modifier.weight(1f)) { Text("⏮ Previous") }
+                        Button(onClick = { playAt(index + 1) }, enabled = !vm.busy && index < playlist.lastIndex, modifier = Modifier.weight(1f)) { Text("Next ⏭") }
+                    }
                     Button(onClick = { closePlayer() }, modifier = Modifier.fillMaxWidth().padding(12.dp)) { Text("Close") }
                 }
             }

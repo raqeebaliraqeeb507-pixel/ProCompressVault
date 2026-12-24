@@ -27,7 +27,7 @@ object Vault {
     fun dir(c: Context) = File(c.filesDir, "vault").apply { mkdirs() }
     fun compressedDir(c: Context) = File(c.filesDir, "compressed").apply { mkdirs() }
     /** Unencrypted videos moved in from Compress; skips the encrypted-vault index files. */
-    fun plainFiles(c: Context) = dir(c).listFiles().orEmpty().filter { it.isFile && !it.name.startsWith("index_") }
+    fun plainFiles(c: Context) = dir(c).listFiles().orEmpty().filter { it.isFile && !it.name.startsWith("index_") && !it.name.startsWith(".") }
     fun hasPin(c: Context) = prefs(c).contains("hash")
 
     private fun hash(salt: String, pin: String) =

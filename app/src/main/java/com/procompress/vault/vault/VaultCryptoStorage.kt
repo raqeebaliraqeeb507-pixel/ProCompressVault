@@ -60,6 +60,13 @@ class VaultCryptoStorage(private val context: Context, private val store: VaultF
         var mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
         if (uri.scheme == "file") File(uri.path!!).let { name = it.name; expected = it.length(); if (it.extension == "mp4") mime = "video/mp4" }
         var video = VaultVideo(UUID.randomUUID().toString(), folderId, name, mime, 0)
+        if (mime.startsWith("video/")) {
+            val plain = store.plain(video)
+            writeAtomic(plain, expected) { out -> context.contentResolver.openInputStream(uri)!!.buffered().use { it.copyTo(out, CHUNK) } }
+            video = video.copy(size = plain.length())
+            try { store.add(video) } catch (e: Exception) { plain.delete(); throw e }
+            return video
+        }
         val target = store.file(video).apply { parentFile!!.mkdirs() }
         val temp = File(target.path + ".tmp")
         try {
@@ -103,6 +110,34 @@ class VaultCryptoStorage(private val context: Context, private val store: VaultF
         }
     }
 
+    private fun writeAtomic(target: File, expected: Long, write: (OutputStream) -> Unit) {
+        target.parentFile!!.mkdirs()
+        val temp = File(target.path + ".tmp")
+        try {
+            FileOutputStream(temp).use { file ->
+                val out = file.buffered(CHUNK); write(out); out.flush(); file.fd.sync()
+            }
+            check(temp.length() > 0 && (expected < 0 || temp.length() == expected)) { "Incomplete copy" }
+            check(temp.renameTo(target)) { "Save failed" }
+        } finally { temp.delete() }
+    }
+
+    /** Private plain file for playback; a legacy encrypted video is migrated once. */
+    fun playable(v: VaultVideo): File {
+        val plain = store.plain(v)
+        if (!plain.exists()) {
+            val old = store.file(v)
+            writeAtomic(plain, v.size) { decrypt(old, it) }
+            old.delete()
+        }
+        return plain
+    }
+
+    private fun writeTo(v: VaultVideo, out: OutputStream) {
+        val f = store.file(v)
+        if (f == store.plain(v)) f.inputStream().use { it.copyTo(out, CHUNK) } else decrypt(f, out)
+    }
+
     fun decrypt(source: File, out: OutputStream) {
         DataInputStream(source.inputStream().buffered()).use { input ->
             val iv = ByteArray(12).also { input.readFully(it) }
@@ -141,13 +176,13 @@ class VaultCryptoStorage(private val context: Context, private val store: VaultF
             }
             val uri = resolver.insert(collection, values)!!
             try {
-                resolver.openOutputStream(uri)!!.use { decrypt(store.file(v), it) }
+                resolver.openOutputStream(uri)!!.use { writeTo(v, it) }
             } catch (e: Exception) { resolver.delete(uri, null, null); throw e }
             resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
         } else {
             val dir = File(Environment.getExternalStoragePublicDirectory(dirName), "ProCompressVault").apply { mkdirs() }
             val file = File(dir, "${System.currentTimeMillis()}_${v.name}")
-            try { file.outputStream().use { decrypt(store.file(v), it) } } catch (e: Exception) { file.delete(); throw e }
+            try { file.outputStream().use { writeTo(v, it) } } catch (e: Exception) { file.delete(); throw e }
             MediaScannerConnection.scanFile(context, arrayOf(file.path), arrayOf(v.mime), null)
         }
     }

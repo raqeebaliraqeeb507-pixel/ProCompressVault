@@ -17,7 +17,7 @@ data class VaultVideo(val id: String, val folderId: String, val name: String, va
 const val VAULT_ROOT_ITEMS = "imports"
 
 class VaultFolderStore(context: Context, private val accountId: String, private val sync: VaultSyncHook) {
-    val root = File(context.filesDir, "vault").apply { mkdirs() }
+    val root = File(context.filesDir, "vault").apply { mkdirs() }.also { File(it, ".nomedia").createNewFile() }
     private val index = AtomicFile(File(root, "index_" + UUID.nameUUIDFromBytes(accountId.toByteArray()) + ".json"))
     var folders = listOf<VaultFolder>(); private set
     var videos = listOf<VaultVideo>(); private set
@@ -34,7 +34,8 @@ class VaultFolderStore(context: Context, private val accountId: String, private 
         }
     }
 
-    fun file(v: VaultVideo) = File(root, "${v.folderId}/${v.id}.bin")
+    fun plain(v: VaultVideo) = File(root, "${v.folderId}/${v.id}.video")
+    fun file(v: VaultVideo) = plain(v).takeIf { it.exists() } ?: File(root, "${v.folderId}/${v.id}.bin")
 
     @Synchronized fun createFolder(name: String, parentFolderId: String? = null) {
         require(name.isNotBlank()) { "Folder name is empty" }
@@ -63,8 +64,9 @@ class VaultFolderStore(context: Context, private val accountId: String, private 
     @Synchronized fun remove(v: VaultVideo) { videos = videos.filter { it.id != v.id }; save(); file(v).delete() }
     @Synchronized fun move(v: VaultVideo, folderId: String) {
         val moved = v.copy(folderId = folderId)
-        file(moved).parentFile!!.mkdirs()
-        check(file(v).renameTo(file(moved))) { "Move failed" }
+        val source = file(v)
+        val target = File(root, "$folderId/${source.name}").apply { parentFile!!.mkdirs() }
+        check(source.renameTo(target)) { "Move failed" }
         videos = videos.map { if (it.id == v.id) moved else it }
         save()
     }
