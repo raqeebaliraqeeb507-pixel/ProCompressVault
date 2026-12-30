@@ -139,8 +139,6 @@ object Auth {
     suspend fun signIn(act: FragmentActivity): Result<Profile> {
         if (!online(act)) return Result.failure(Exception("انٹرنیٹ دستیاب نہیں۔ کنکشن آن کر کے دوبارہ کوشش کریں۔"))
         val clientId = act.getString(R.string.default_web_client_id).trim()
-        if (clientId.isEmpty() || clientId.startsWith("REPLACE_ME"))
-            return Result.failure(Exception("Google Sign-In isn't set up in this build. Use email sign up instead."))
         return try {
             val opt = GetSignInWithGoogleOption.Builder(clientId).build()
             val res = CredentialManager.create(act)
