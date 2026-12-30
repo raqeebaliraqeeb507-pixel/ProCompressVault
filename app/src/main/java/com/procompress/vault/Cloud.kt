@@ -1,5 +1,7 @@
 package com.procompress.vault
 
+import androidx.compose.ui.Modifier
+
 import android.app.Activity
 import androidx.compose.ui.unit.dp
 import android.content.Intent
