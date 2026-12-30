@@ -682,7 +682,6 @@ fun CloudScreen(profile: Profile?) {
                 TextButton(onClick = { refresh() }) { Text("Refresh") }
             }
             status?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            BackupPanel(profile.email)
             if (!online) Text(
                 if (!Cloud.configured(ctx)) "صرف اسی فون میں محفوظ (بیک اپ نہیں)۔ آن لائن سنک Firebase کلیدیں لگانے پر چلے گا۔"
                 else "صرف اسی فون میں محفوظ (بیک اپ نہیں)۔ آن لائن اپ لوڈ کے لیے Google یا Email سے دوبارہ سائن اِن کریں۔",

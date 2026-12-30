@@ -17,7 +17,10 @@ data class VaultVideo(val id: String, val folderId: String, val name: String, va
 private var shared: VaultFolderStore? = null
 /** One shared instance, so the Compress and Vault screens never overwrite each other's index. */
 @Synchronized fun localVaultStore(context: Context): VaultFolderStore =
-    shared ?: VaultFolderStore(context.applicationContext, "local") { _, _ -> }.also { shared = it }
+    shared ?: context.applicationContext.let { app ->
+        // Every saved vault change is backed up, whichever screen made it.
+        VaultFolderStore(app, "local") { _, _ -> com.procompress.vault.Auth.profile(app)?.let { com.procompress.vault.Backup.sync(app, it.email) } }
+    }.also { shared = it }
 
 /** folderId used for items that sit directly in the vault root. */
 const val VAULT_ROOT_ITEMS = "imports"

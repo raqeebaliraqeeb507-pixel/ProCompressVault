@@ -1,8 +1,8 @@
 package com.procompress.vault
 
-import androidx.compose.ui.Modifier
-
 import android.app.Activity
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.unit.dp
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -123,7 +123,7 @@ private interface Target {
 
 private class FolderTarget(val c: Context, tree: Uri, hash: String) : Target {
     private fun DocumentFile.child(n: String) = findFile(n) ?: createDirectory(n) ?: error("فولڈر نہیں بن سکا")
-    private val dir = DocumentFile.fromTreeUri(c, tree)!!.child("ProCompressVault_Backup").child(hash)
+    private val dir = DocumentFile.fromTreeUri(c, tree)!!.child("ProCompressVault_Backup").child(hash).child("vault")
     override fun sizes() = dir.listFiles().associate { (it.name ?: "") to it.length() }
     override fun read(name: String) = c.contentResolver.openInputStream(dir.findFile(name)!!.uri)!!
     override fun put(name: String, length: Long, source: () -> InputStream) {
@@ -226,7 +226,27 @@ object Backup {
     class Item(val key: String, val name: String, val folder: String, val size: Long, val sha: String, val open: () -> InputStream)
 
     /** Drive first, then the phone folder; each video is listed once. */
-    suspend fun list(c: Context, email: String): List<Item> = withContext(Dispatchers.IO) {
+    suspend fun list(c: Context, email: String): List<Item> = all(c, email).distinctBy { it.key }
+
+    var restoring by mutableStateOf(false)
+    private val restoreLock = Mutex()
+
+    /** Restores everything missing from the vault. A failed Drive copy falls back to the phone copy. */
+    suspend fun restoreAll(c: Context, email: String): String = restoreLock.withLock {
+        restoring = true
+        try {
+            var done = 0; var failed = ""
+            for (item in all(c, email)) {
+                if (localVaultStore(c).videos.any { (item.sha.isNotEmpty() && it.sha == item.sha) || it.id == item.key }) continue
+                status = "بحال ہو رہی ہے: ${item.name}"
+                val r = restore(c, item)
+                if (r.startsWith("والٹ میں بحال")) done++ else if (r.startsWith("بحالی ناکام")) failed = "\n$r"
+            }
+            "$done ویڈیوز بحال ہوئیں۔$failed"
+        } finally { restoring = false }
+    }
+
+    private suspend fun all(c: Context, email: String): List<Item> = withContext(Dispatchers.IO) {
         targets(c, email, silentToken(c)).flatMap { (label, make) ->
             runCatching {
                 val t = make(); val have = t.sizes(); val index = manifest(t, have)
@@ -235,7 +255,7 @@ object Backup {
                     Item(k, o.getString("name"), o.optString("folder"), o.getLong("size"), o.optString("sha")) { t.read(k) }
                 }.toList()
             }.getOrElse { status = "$label: ${it.message}"; emptyList() }
-        }.distinctBy { it.key }
+        }
     }
 
     suspend fun restore(c: Context, item: Item): String = withContext(Dispatchers.IO) {
@@ -256,15 +276,19 @@ object Backup {
 }
 
 @Composable
-fun BackupPanel(email: String) {
+fun BackupPanel(email: String, autoRestore: Boolean = false) {
     val c = LocalContext.current
     val scope = rememberCoroutineScope()
     var items by remember { mutableStateOf(listOf<Backup.Item>()) }
     var note by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    fun load() { scope.launch { busy = true; items = Backup.list(c, email); busy = false; Backup.sync(c, email) } }
+    fun load() { scope.launch {
+        busy = true
+        if (autoRestore) note = Backup.restoreAll(c, email)
+        items = Backup.list(c, email); busy = false; Backup.sync(c, email)
+    } }
     val consent = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
-        if (r.resultCode == Activity.RESULT_OK) load() else note = "Drive کی اجازت نہیں ملی۔"
+        if (r.resultCode == Activity.RESULT_OK) load() else { note = "Drive کی اجازت نہیں ملی۔"; load() }
     }
     val folder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u ->
         if (u != null) {
@@ -273,17 +297,18 @@ fun BackupPanel(email: String) {
             load()
         }
     }
-    LaunchedEffect(email) { load() }
+    fun connectDrive() {
+        scope.launch {
+            try {
+                val r = Identity.getAuthorizationClient(c).authorize(Backup.request()).await()
+                val p = r.pendingIntent
+                if (r.hasResolution() && p != null) consent.launch(IntentSenderRequest.Builder(p.intentSender).build()) else load()
+            } catch (e: Exception) { note = "Drive سیٹ اپ نہیں: ${e.message}"; load() }
+        }
+    }
+    LaunchedEffect(email) { if (autoRestore) connectDrive() else load() }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Button(onClick = {
-            scope.launch {
-                try {
-                    val r = Identity.getAuthorizationClient(c).authorize(Backup.request()).await()
-                    val p = r.pendingIntent
-                    if (r.hasResolution() && p != null) consent.launch(IntentSenderRequest.Builder(p.intentSender).build()) else load()
-                } catch (e: Exception) { note = "Drive سیٹ اپ نہیں: ${e.message}" }
-            }
-        }) { Text("Google Drive بیک اپ") }
+        Button(onClick = { connectDrive() }) { Text("Google Drive بیک اپ") }
         OutlinedButton(onClick = { folder.launch(null) }) { Text("فون بیک اپ فولڈر (Documents)") }
         Text("فون فولڈر کی ویڈیوز Locked Vault سے باہر، دوسری ایپس کو نظر آ سکتی ہیں۔", style = MaterialTheme.typography.bodySmall)
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -294,5 +319,69 @@ fun BackupPanel(email: String) {
                 Button(enabled = !busy, onClick = { scope.launch { busy = true; note = Backup.restore(c, item); busy = false } }) { Text("Restore") }
             }
         }
+    }
+}
+
+/** One-time step after sign-in: connect the backups and bring old videos back into the Locked Vault. */
+@Composable
+fun RestoreGate(email: String, onDone: () -> Unit) {
+    Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("پرانی ویڈیوز کی بحالی", style = MaterialTheme.typography.titleLarge)
+        Text("Drive کی اجازت دیں۔ فون بیک اپ کے لیے Documents فولڈر منتخب کریں۔")
+        BackupPanel(email, autoRestore = true)
+        Button(onClick = onDone, enabled = !Backup.restoring, modifier = Modifier.fillMaxWidth()) { Text("ایپ میں جائیں") }
+    }
+}
+
+@Composable
+fun CloudHub(profile: Profile) {
+    val c = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var legacy by remember { mutableStateOf(false) }
+    var showList by remember { mutableStateOf(false) }
+    var picked by remember { mutableStateOf(setOf<java.io.File>()) }
+    var busy by remember { mutableStateOf(false) }
+    var note by remember { mutableStateOf("") }
+    if (legacy) {
+        Column { TextButton(onClick = { legacy = false }) { Text("← واپس") }; CloudScreen(profile) }
+        return
+    }
+    // Backups are made from the vault, so chosen videos are saved there first; the originals stay.
+    fun save(uris: List<Uri>) {
+        scope.launch {
+            busy = true
+            var ok = 0; var error = ""
+            withContext(Dispatchers.IO) {
+                val crypto = VaultCryptoStorage(c, localVaultStore(c))
+                for (u in uris) try { crypto.import(u, VAULT_ROOT_ITEMS); ok++ }
+                catch (e: DuplicateVideoException) { ok++ }
+                catch (e: Exception) { error = "\nناکام: ${e.message}" }
+            }
+            note = "$ok ویڈیو Locked Vault میں محفوظ۔ بیک اپ کی حالت نیچے دیکھیں۔$error"
+            Backup.sync(c, profile.email)
+            picked = emptySet(); busy = false
+        }
+    }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { if (it.isNotEmpty()) save(it) }
+    val big = Modifier.fillMaxWidth().height(80.dp)
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Button(onClick = { picker.launch(arrayOf("video/*")) }, modifier = big, enabled = !busy) { Text("📱 موبائل کی میموری") }
+        Button(onClick = { showList = !showList }, modifier = big, enabled = !busy) { Text("🎬 کمپریس ویڈیو") }
+        if (showList) {
+            val files = Vault.compressedDir(c).listFiles().orEmpty().filter { it.isFile }
+            if (files.isEmpty()) Text("کوئی کمپریس ویڈیو موجود نہیں۔")
+            files.forEach { f ->
+                Row {
+                    Checkbox(f in picked, { on -> picked = if (on) picked + f else picked - f })
+                    Text(f.name, Modifier.weight(1f), maxLines = 2)
+                }
+            }
+            Button(onClick = { save(picked.map { Uri.fromFile(it) }) }, enabled = !busy && picked.isNotEmpty()) { Text("منتخب ویڈیوز محفوظ کریں") }
+        }
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        Text(note)
+        BackupPanel(profile.email)
+        TextButton(onClick = { legacy = true }) { Text("Firebase Cloud library") }
     }
 }

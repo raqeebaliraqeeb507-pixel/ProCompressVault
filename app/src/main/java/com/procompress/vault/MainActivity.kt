@@ -81,22 +81,39 @@ fun Root(act: MainActivity) {
 
     if (emailForm) EmailDialog(act, onDone = { profile = it; authMsg = null; emailForm = false }, onClose = { emailForm = false })
 
+    val signIn: () -> Unit = {
+        if (!Auth.online(act)) authMsg = "انٹرنیٹ دستیاب نہیں۔ کنکشن آن کر کے دوبارہ کوشش کریں۔"
+        else if (!Auth.googleConfigured(act)) openAccountList()
+        else scope.launch {
+            busy = true
+            Auth.signIn(act)
+                .onSuccess { profile = it; authMsg = null }
+                .onFailure { authMsg = it.message; openAccountList() }
+            busy = false
+        }
+    }
+
+    // Mandatory sign-in: nothing else is composed until there is a saved account.
+    val account = profile
+    if (account == null) {
+        Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.Center) {
+            AccountHeader(null, busy, authMsg, !Auth.online(act), onIn = signIn, onOut = {}, onEmail = {})
+        }
+        return
+    }
+    val setupKey = "setup_" + Backup.hash(account.email)
+    var setupDone by remember { mutableStateOf(Backup.prefs(act).getBoolean(setupKey, false)) }
+    if (!setupDone) {
+        RestoreGate(account.email) { Backup.prefs(act).edit().putBoolean(setupKey, true).apply(); setupDone = true }
+        return
+    }
+
     ModalNavigationDrawer(
         drawerState = drawer,
         drawerContent = {
             ModalDrawerSheet {
                 AccountHeader(profile, busy, authMsg, !Auth.online(act),
-                    onIn = {
-                        if (!Auth.online(act)) authMsg = "انٹرنیٹ دستیاب نہیں۔ کنکشن آن کر کے دوبارہ کوشش کریں۔"
-                        else if (!Auth.googleConfigured(act)) openAccountList()
-                        else scope.launch {
-                            busy = true
-                            Auth.signIn(act)
-                                .onSuccess { profile = it; authMsg = null }
-                                .onFailure { authMsg = it.message; openAccountList() }
-                            busy = false
-                        }
-                    },
+                    onIn = signIn,
                     onOut = { scope.launch { Auth.signOut(act); profile = null; authMsg = null } },
                     onEmail = { authMsg = null; emailForm = true })
                 HorizontalDivider()
@@ -115,7 +132,7 @@ fun Root(act: MainActivity) {
             Box(Modifier.padding(pad).fillMaxSize()) {
                 when (screen) {
                     "vault" -> VaultScreen(act)
-                    "cloud" -> CloudScreen(profile)
+                    "cloud" -> CloudHub(account)
                     else -> CompressScreen(vm, act)
                 }
             }
@@ -152,7 +169,6 @@ fun AccountHeader(p: Profile?, busy: Boolean, msg: String?, offline: Boolean, on
             Button(onClick = onIn, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
                 Text(if (busy) "Signing in…" else "Sign up with Gmail")
             }
-            OutlinedButton(onClick = onEmail, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Email sign up / sign in") }
         }
         if (offline) Text("Offline — Google sign-in and cloud paused", style = MaterialTheme.typography.bodySmall)
         msg?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
