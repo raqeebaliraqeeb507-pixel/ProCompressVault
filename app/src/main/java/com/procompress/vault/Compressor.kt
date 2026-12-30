@@ -192,17 +192,74 @@ class CompressVM(app: Application) : AndroidViewModel(app) {
         currentOut?.takeIf { f -> done.none { it.file == f } }?.delete()
     }
 
-    fun moveToVault(d: Done): Boolean {
-        val ctx = getApplication<Application>()
-        d.gallery?.let { try { ctx.contentResolver.delete(it, null, null) } catch (_: Exception) {} }
-        val ok = Vault.moveIn(ctx, d.file)
-        if (ok) done = done - d
-        return ok
+    var securing by mutableStateOf(false); private set
+    var note by mutableStateOf<String?>(null); private set
+    var deleteRequest by mutableStateOf<android.content.IntentSender?>(null)
+    private val pending = mutableListOf<Uri>()
+    private var deletingAll = false
+    private var failedCount = 0
+    private val deletedMsg = "اصل ویڈیو حذف ہو گئی اور کمپریس شدہ ویڈیو محفوظ کر دی گئی ہے۔"
+    private val keptMsg = "کمپریس شدہ ویڈیو والٹ میں محفوظ ہے، مگر اصل ویڈیو حذف نہ ہو سکی"
+
+    /** Copies each output into the vault and verifies it; only then are the originals deleted. */
+    fun saveAndDelete(items: List<Done>, move: Boolean) {
+        if (securing || items.isEmpty()) return
+        securing = true; note = null
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val saved = mutableListOf<Done>()
+            var error: String? = null
+            withContext(Dispatchers.IO) {
+                val store = com.procompress.vault.vault.localVaultStore(ctx)
+                val crypto = com.procompress.vault.vault.VaultCryptoStorage(ctx, store)
+                for (d in items) try {
+                    check(d.file.exists() && d.file.length() > 0) { "کمپریس شدہ فائل موجود نہیں" }
+                    try {
+                        val v = crypto.import(Uri.fromFile(d.file), com.procompress.vault.vault.VAULT_ROOT_ITEMS)
+                        check(store.file(v).exists() && v.size == d.file.length() && store.videos.any { it.id == v.id }) { "والٹ کاپی ادھوری ہے" }
+                    } catch (e: com.procompress.vault.vault.DuplicateVideoException) { } // identical copy already recorded
+                    saved.add(d)
+                } catch (e: Exception) { error = e.message }
+            }
+            deletingAll = !move && saved.size == items.size
+            failedCount = 0
+            if (!originalsGone) failedCount = withContext(Dispatchers.IO) {
+                com.procompress.vault.vault.GalleryRemover.queue(ctx, saved.map { it.info.uri }, pending)
+            }
+            if (move) {
+                saved.forEach { d ->
+                    d.gallery?.let { runCatching { ctx.contentResolver.delete(it, null, null) } }
+                    d.file.delete()
+                }
+                done = done - saved.toSet()
+            }
+            securing = false
+            if (error != null) note = "والٹ میں محفوظ نہ ہو سکی، اصل ویڈیو برقرار ہے: $error"
+            if (saved.isNotEmpty()) removePending()
+        }
+    }
+
+    private fun removePending() {
+        try {
+            val request = com.procompress.vault.vault.GalleryRemover.remove(getApplication(), pending)
+            if (request != null) deleteRequest = request else finishDelete()
+        } catch (e: Exception) { pending.clear(); note = "$keptMsg: ${e.message}" }
+    }
+
+    private fun finishDelete() {
+        if (failedCount > 0) note = "$keptMsg: فائل کا راستہ یا اجازت دستیاب نہیں۔ گیلری سے خود حذف کریں۔"
+        else { if (deletingAll) originalsGone = true; note = listOfNotNull(note, deletedMsg).joinToString("\n") }
+    }
+
+    fun onDeleteResult(ok: Boolean) {
+        if (!ok) { pending.clear(); note = "$keptMsg: آپ نے اجازت نہیں دی۔" }
+        else if (android.os.Build.VERSION.SDK_INT >= 30) { pending.clear(); finishDelete() }
+        else removePending()
     }
 
     fun reset() {
         queue = emptyList(); done = emptyList(); current = 0; progress = 0
-        running = false; finished = false; error = null; originalsGone = false
+        running = false; finished = false; error = null; originalsGone = false; note = null; pending.clear()
     }
 
     override fun onCleared() { h.removeCallbacks(poller); try { transformer?.cancel() } catch (_: Exception) {} }

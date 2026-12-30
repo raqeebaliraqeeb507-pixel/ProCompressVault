@@ -151,35 +151,27 @@ internal fun FilledTonalButton(onClick: () -> Unit, modifier: Modifier = Modifie
     Button3D(onClick, modifier, enabled, contentPadding, MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer, content)
 
 // ---------------- Compress (batch) ----------------
-private fun deleteOriginals(c: Context, uris: List<Uri>, launch: (IntentSender) -> Unit, done: (Boolean) -> Unit) {
-    fun tryDel(u: Uri): Boolean {
-        try { if (DocumentsContract.deleteDocument(c.contentResolver, u)) return true } catch (_: Exception) {}
-        try { if (c.contentResolver.delete(u, null, null) > 0) return true } catch (_: Exception) {}
-        return false
-    }
-    val left = uris.filter { !tryDel(it) }
-    if (left.isEmpty()) { done(true); return }
-    if (Build.VERSION.SDK_INT >= 30) {
-        try {
-            val m = left.mapNotNull { if (Build.VERSION.SDK_INT >= 31) MediaStore.getMediaUri(c, it) else it }
-            if (m.isNotEmpty()) { launch(MediaStore.createDeleteRequest(c.contentResolver, m).intentSender); return }
-        } catch (_: Exception) {}
-    }
-    done(false)
-}
-
 @Composable
 fun CompressScreen(vm: CompressVM, act: MainActivity) {
     val ctx = LocalContext.current
     var msg by remember { mutableStateOf<String?>(null) }
     var preview by remember { mutableIntStateOf(0) }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { l ->
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { l ->
         if (l.isNotEmpty()) { msg = null; preview = 0; vm.pick(l) }
     }
     val delLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
-        if (r.resultCode == Activity.RESULT_OK) { vm.originalsGone = true; msg = "Originals deleted. Space freed." }
+        vm.onDeleteResult(r.resultCode == Activity.RESULT_OK)
     }
+    var confirmDelete by remember { mutableStateOf(false) }
+    LaunchedEffect(vm.deleteRequest) {
+        vm.deleteRequest?.let { vm.deleteRequest = null; delLauncher.launch(IntentSenderRequest.Builder(it).build()) }
+    }
+    if (confirmDelete) AlertDialog(onDismissRequest = { confirmDelete = false },
+        title = { Text("اصل ویڈیو حذف کریں؟") },
+        text = { Text("کمپریس شدہ کاپی والٹ میں محفوظ کرنے کے بعد اصل ویڈیو مستقل حذف ہو جائے گی۔") },
+        confirmButton = { TextButton({ confirmDelete = false; vm.saveAndDelete(vm.done, false) }) { Text("حذف کریں") } },
+        dismissButton = { TextButton({ confirmDelete = false }) { Text("منسوخ") } })
     DisposableEffect(vm.running) {
         if (vm.running) act.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         onDispose { act.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
@@ -187,7 +179,7 @@ fun CompressScreen(vm: CompressVM, act: MainActivity) {
 
     val queue = vm.queue; val done = vm.done
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Button(onClick = { picker.launch("video/*") }, enabled = !vm.running, modifier = Modifier.fillMaxWidth()) {
+        Button(onClick = { picker.launch(arrayOf("video/*")) }, enabled = !vm.running, modifier = Modifier.fillMaxWidth()) {
             Text("Pick Videos (select several)")
         }
         vm.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -237,23 +229,19 @@ fun CompressScreen(vm: CompressVM, act: MainActivity) {
                             Text(if (d.gallery != null) "✓ Saved to Gallery › Compressor App" else "Kept in app (gallery save needs Android 10+)", style = MaterialTheme.typography.bodySmall)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(onClick = { preview = i }) { Text("Preview") }
-                                Button(onClick = { msg = if (vm.moveToVault(d)) "Moved to Vault (removed from Gallery)." else "Move failed." }) { Text("🔒 Move to Vault") }
+                                Button(enabled = !vm.securing, onClick = { msg = null; vm.saveAndDelete(listOf(d), true) }) { Text("🔒 Move to Vault") }
                             }
                         }
                     }
                 }
-                OutlinedButton(
-                    enabled = !vm.originalsGone, modifier = Modifier.fillMaxWidth(),
-                    onClick = {
-                        deleteOriginals(ctx, done.map { it.info.uri }, { delLauncher.launch(IntentSenderRequest.Builder(it).build()) }) { ok ->
-                            if (ok) { vm.originalsGone = true; msg = "Originals deleted. Space freed." } else msg = "Could not delete some originals. Delete them from your Gallery."
-                        }
-                    }
-                ) { Text("Delete Originals to Free Space") }
+                if (!vm.originalsGone && done.all { it.file.length() > 0 }) Button(
+                    enabled = !vm.securing, modifier = Modifier.fillMaxWidth(), onClick = { msg = null; confirmDelete = true }
+                ) { Text("Delete Original Video / اصل ویڈیو حذف کریں") }
             }
             TextButton(onClick = { vm.reset(); preview = 0 }, modifier = Modifier.fillMaxWidth()) { Text("Compress more videos") }
         }
-        msg?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
+        if (vm.securing) LinearProgressIndicator(Modifier.fillMaxWidth())
+        (vm.note ?: msg)?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
     }
 }
 
@@ -338,14 +326,14 @@ fun VaultScreen(act: FragmentActivity) {
 }
 
 class VaultVM(app: Application, private val saved: SavedStateHandle) : AndroidViewModel(app) {
-    private val store = VaultFolderStore(app, "local") { _, _ -> }
+    private val store = localVaultStore(app)
     private val crypto = VaultCryptoStorage(app, store)
     var items by mutableStateOf(store.videos); private set
     var folders by mutableStateOf(store.folders); private set
     var folderId by mutableStateOf(saved.get<String>("folder")?.takeIf { id -> store.folders.any { it.id == id } }); private set
     var msg by mutableStateOf<String?>(null)
     var busy by mutableStateOf(false); private set
-    var removeAfter by mutableStateOf(false)
+    var removeAfter by mutableStateOf(true)
     var deleteRequest by mutableStateOf<IntentSender?>(null)
     private val pending = mutableListOf<Uri>()
 
@@ -363,6 +351,7 @@ class VaultVM(app: Application, private val saved: SavedStateHandle) : AndroidVi
             ?.use { if (it.moveToFirst()) it.getString(0) else null }
     }.getOrNull() ?: "file"
 
+    fun refresh() { items = store.videos; folders = store.folders }
     fun openFolder(id: String?) { folderId = id; saved["folder"] = id; msg = null }
     fun pathOf(id: String?) = (listOf("Vault") + store.path(id).map { it.name }).joinToString(" > ")
     fun newFolder(name: String) {
@@ -407,12 +396,12 @@ class VaultVM(app: Application, private val saved: SavedStateHandle) : AndroidVi
                 try {
                     withContext(Dispatchers.IO) { crypto.import(u, target) }
                     items = store.videos
-                    if (remove) GalleryRemover.mediaUri(u)?.let { pending.add(it) } ?: kept++
+                    if (remove) kept += withContext(Dispatchers.IO) { GalleryRemover.queue(getApplication(), listOf(u), pending) }
                 } catch (e: DuplicateVideoException) { duplicates++; duplicateMsg = "\n${e.message}" }
                 catch (e: Exception) { errors.add("${nameOf(u)}: ${e.message ?: "import failed"}") }
             }
             val summary = "Added ${uris.size - errors.size - duplicates} of ${uris.size}." + duplicateMsg +
-                (if (kept > 0) " Delete $kept original(s) yourself." else "") +
+                (if (kept > 0) " $kept اصل فائل(یں) حذف نہ ہو سکیں (اجازت یا جگہ دستیاب نہیں)؛ والٹ کاپی محفوظ ہے۔" else "") +
                 errors.joinToString("") { "\nCould not import $it" }
             removePending(summary)
         }
@@ -472,7 +461,7 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
     }
     val total = subfolders.size + here.size + files.size
     BackHandler(current != null) { vm.openFolder(path.lastOrNull()?.parentFolderId) }
-    LaunchedEffect(Unit) { vm.encryptPlain() }
+    LaunchedEffect(Unit) { vm.refresh(); vm.encryptPlain() }
     fun closePlayer() { playing?.let { if (it.parentFile?.name == "vault_preview") it.delete() }; playing = null }
     fun playAt(i: Int) {
         val v = playlist.getOrNull(i) ?: return

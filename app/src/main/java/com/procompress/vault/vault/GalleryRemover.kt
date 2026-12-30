@@ -23,6 +23,25 @@ object GalleryRemover {
         return ContentUris.withAppendedId(base, id)
     }
 
+    /**
+     * Deletes what it can directly and queues gallery items in [pending] for [remove].
+     * Returns how many originals could not be deleted or identified.
+     */
+    fun queue(context: Context, uris: List<Uri>, pending: MutableList<Uri>): Int = uris.count { u ->
+        if (u.scheme == "file") return@count !java.io.File(u.path!!).delete()
+        val direct = runCatching {
+            DocumentsContract.isDocumentUri(context, u) && DocumentsContract.deleteDocument(context.contentResolver, u)
+        }.getOrDefault(false)
+        if (direct) return@count false
+        val media = runCatching {
+            mediaUri(u)
+                ?: u.takeIf { it.authority == MediaStore.AUTHORITY && it.pathSegments.firstOrNull() != "picker" }
+                ?: if (Build.VERSION.SDK_INT >= 29) MediaStore.getMediaUri(context, u) else null
+        }.getOrNull()
+        if (media != null) pending.add(media)
+        media == null
+    }
+
     /** Returns a system dialog to launch, or null when finished. Handled URIs are removed from [pending]. */
     fun remove(context: Context, pending: MutableList<Uri>): IntentSender? {
         if (pending.isEmpty()) return null

@@ -124,13 +124,24 @@ object Auth {
         }
     }
 
+    fun googleConfigured(c: Context): Boolean {
+        val id = c.getString(R.string.default_web_client_id).trim()
+        return id.isNotEmpty() && !id.startsWith("REPLACE_ME")
+    }
+
+    /** Local session for an account picked in Android's chooser (email only, not verified by Google). */
+    fun saveDeviceAccount(c: Context, email: String): Profile {
+        val p = Profile(email.substringBefore('@'), email, null)
+        prefs(c).edit().putString("name", p.name).putString("email", p.email).remove("avatar").remove("idToken").apply()
+        return p
+    }
+
     suspend fun signIn(act: FragmentActivity): Result<Profile> {
-        if (!online(act)) return Result.failure(Exception("You're offline. Connect to the internet to sign in."))
+        if (!online(act)) return Result.failure(Exception("انٹرنیٹ دستیاب نہیں۔ کنکشن آن کر کے دوبارہ کوشش کریں۔"))
         val clientId = act.getString(R.string.default_web_client_id).trim()
         if (clientId.isEmpty() || clientId.startsWith("REPLACE_ME"))
             return Result.failure(Exception("Google Sign-In isn't set up in this build. Use email sign up instead."))
         return try {
-            verifyUser(act)?.let { return Result.failure(Exception(it)) }
             val opt = GetSignInWithGoogleOption.Builder(clientId).build()
             val res = CredentialManager.create(act)
                 .getCredential(act, GetCredentialRequest.Builder().addCredentialOption(opt).build())
@@ -144,11 +155,10 @@ object Auth {
                 Result.success(p)
             } else Result.failure(Exception("Unsupported credential type"))
         } catch (e: Exception) {
-            val setup = "Check that this APK's SHA-1 and the Web client ID are registered, or use email sign up."
             Result.failure(Exception(when (e) {
-                is NoCredentialException -> "No Google account available. Add one in Android Settings. $setup"
-                is GetCredentialCancellationException -> "Google sign-in was cancelled. If you didn't cancel: $setup"
-                else -> "Google sign-in failed: ${e.message}. $setup"
+                is NoCredentialException -> "کوئی گوگل اکاؤنٹ دستیاب نہیں۔ فون کی سیٹنگز میں اکاؤنٹ شامل کریں اور ایپ کا SHA-1 رجسٹر ہونا چیک کریں۔"
+                is GetCredentialCancellationException -> "گوگل سائن ان منسوخ ہو گیا۔"
+                else -> "گوگل سائن ان ناکام: ${e.message}"
             }))
         }
     }

@@ -65,6 +65,13 @@ fun Root(act: MainActivity) {
         scope.launch { drawer.close() }
     }
 
+    val chooser = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) { r ->
+        val email = r.data?.getStringExtra(android.accounts.AccountManager.KEY_ACCOUNT_NAME)
+        if (email != null) { profile = Auth.saveDeviceAccount(act, email); authMsg = null }
+        else authMsg = "اکاؤنٹ منتخب نہیں کیا گیا۔"
+    }
+
     if (emailForm) EmailDialog(act, onDone = { profile = it; authMsg = null; emailForm = false }, onClose = { emailForm = false })
 
     ModalNavigationDrawer(
@@ -73,7 +80,12 @@ fun Root(act: MainActivity) {
             ModalDrawerSheet {
                 AccountHeader(profile, busy, authMsg, !Auth.online(act),
                     onIn = {
-                        scope.launch {
+                        if (!Auth.online(act)) authMsg = "انٹرنیٹ دستیاب نہیں۔ کنکشن آن کر کے دوبارہ کوشش کریں۔"
+                        else if (!Auth.googleConfigured(act)) try {
+                            chooser.launch(android.accounts.AccountManager.newChooseAccountIntent(
+                                null, null, arrayOf("com.google"), null, null, null, null))
+                        } catch (e: Exception) { authMsg = "اکاؤنٹ کی فہرست نہیں کھل سکی۔" }
+                        else scope.launch {
                             busy = true
                             Auth.signIn(act)
                                 .onSuccess { profile = it; authMsg = null }
