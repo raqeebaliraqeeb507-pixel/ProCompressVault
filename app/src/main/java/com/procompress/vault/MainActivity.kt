@@ -147,10 +147,6 @@ fun AccountHeader(p: Profile?, busy: Boolean, msg: String?, offline: Boolean, on
                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onIn, enabled = !busy) { Text(if (busy) "Please wait…" else "Switch") }
-                TextButton(onClick = onOut, enabled = !busy) { Text("Disconnect") }
-            }
         } else {
             Text("ProCompress Vault", style = MaterialTheme.typography.titleLarge)
             Button(onClick = onIn, enabled = !busy, modifier = Modifier.fillMaxWidth()) {

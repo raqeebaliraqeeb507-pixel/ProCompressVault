@@ -1,5 +1,27 @@
 package com.procompress.vault
 
+import android.app.Activity
+import androidx.compose.ui.unit.dp
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.platform.LocalContext
+import androidx.documentfile.provider.DocumentFile
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.Scope
+import com.procompress.vault.vault.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import android.content.Context
 import android.net.Uri
 import com.google.firebase.FirebaseApp
@@ -87,5 +109,188 @@ object LocalLibrary {
             source.copyTo(part, overwrite = true, bufferSize = 64 * 1024)
             check(part.length() == source.length() && part.renameTo(File(dir(c, uid), source.name))) { "Copy incomplete" }
         } finally { part.delete() }
+    }
+}
+
+/** A backup destination: flat files named by SHA-256, plus manifest.json. */
+private interface Target {
+    fun sizes(): Map<String, Long>
+    fun read(name: String): InputStream
+    fun put(name: String, length: Long, source: () -> InputStream)
+}
+
+private class FolderTarget(val c: Context, tree: Uri, hash: String) : Target {
+    private fun DocumentFile.child(n: String) = findFile(n) ?: createDirectory(n) ?: error("فولڈر نہیں بن سکا")
+    private val dir = DocumentFile.fromTreeUri(c, tree)!!.child("ProCompressVault_Backup").child(hash)
+    override fun sizes() = dir.listFiles().associate { (it.name ?: "") to it.length() }
+    override fun read(name: String) = c.contentResolver.openInputStream(dir.findFile(name)!!.uri)!!
+    override fun put(name: String, length: Long, source: () -> InputStream) {
+        val f = dir.findFile(name) ?: dir.createFile("application/octet-stream", name)!!
+        source().use { i -> c.contentResolver.openOutputStream(f.uri, "wt")!!.use { i.copyTo(it, 64 * 1024) } }
+    }
+}
+
+/** Google Drive hidden app folder (drive.appdata). */
+private class DriveTarget(val token: String, email: String) : Target {
+    private val api = "https://www.googleapis.com/drive/v3"
+    private val ids = HashMap<String, String>()
+    private fun open(url: String, method: String = "GET") = (URL(url).openConnection() as HttpURLConnection).apply {
+        requestMethod = method; setRequestProperty("Authorization", "Bearer $token")
+    }
+    private fun HttpURLConnection.ok() = apply { check(responseCode in 200..299) { "Drive error $responseCode" } }
+    private fun json(url: String) = JSONObject(open(url).ok().inputStream.bufferedReader().use { it.readText() })
+
+    init {
+        val owner = json("$api/about?fields=user(emailAddress)").getJSONObject("user").getString("emailAddress")
+        check(owner.equals(email, true)) { "Drive کا اکاؤنٹ ($owner) سائن اِن Gmail سے مختلف ہے" }
+    }
+    override fun sizes(): Map<String, Long> {
+        val out = HashMap<String, Long>()
+        var page = ""
+        do {
+            val r = json("$api/files?spaces=appDataFolder&pageSize=1000&fields=nextPageToken,files(id,name,size)$page")
+            val a = r.getJSONArray("files")
+            for (i in 0 until a.length()) a.getJSONObject(i).let { ids[it.getString("name")] = it.getString("id"); out[it.getString("name")] = it.optLong("size") }
+            page = r.optString("nextPageToken").let { if (it.isEmpty()) "" else "&pageToken=$it" }
+        } while (page.isNotEmpty())
+        return out
+    }
+    override fun read(name: String): InputStream = open("$api/files/${ids[name]}?alt=media").ok().inputStream
+    override fun put(name: String, length: Long, source: () -> InputStream) {
+        val start = open("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable", "POST")
+        start.doOutput = true
+        start.setRequestProperty("Content-Type", "application/json")
+        start.outputStream.use { it.write("""{"name":"$name","parents":["appDataFolder"]}""".toByteArray()) }
+        val up = open(start.ok().getHeaderField("Location"), "PUT")
+        up.doOutput = true
+        up.setFixedLengthStreamingMode(length)
+        source().use { i -> up.outputStream.use { i.copyTo(it, 64 * 1024) } }
+        up.ok()
+        ids[name]?.let { open("$api/files/$it", "DELETE").ok().responseCode } // old version, only after the new one is up
+    }
+}
+
+object Backup {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lock = Mutex()
+    var status by mutableStateOf("")
+    fun hash(email: String) = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(email.trim().lowercase().toByteArray()).joinToString("") { "%02x".format(it) }
+    fun prefs(c: Context) = c.getSharedPreferences("backup", Context.MODE_PRIVATE)
+    fun request() = AuthorizationRequest.builder()
+        .setRequestedScopes(listOf(Scope("https://www.googleapis.com/auth/drive.appdata"))).build()
+
+    private fun manifest(t: Target, have: Map<String, Long>) =
+        if ("manifest.json" in have) JSONObject(t.read("manifest.json").bufferedReader().use { it.readText() }) else JSONObject()
+
+    /** Adds missing videos; entries already in the manifest are kept (a fresh install never wipes them). */
+    private fun push(c: Context, t: Target) {
+        val store = localVaultStore(c)
+        val have = t.sizes()
+        val index = manifest(t, have)
+        for (v in store.videos.filter { it.mime.startsWith("video/") }) {
+            val f = store.plain(v)
+            if (!f.exists()) continue
+            val key = v.sha.ifEmpty { v.id }
+            if (have[key] != f.length()) t.put(key, f.length()) { f.inputStream() }
+            index.put(key, JSONObject().put("name", v.name).put("size", f.length()).put("sha", v.sha)
+                .put("folder", store.folders.firstOrNull { it.id == v.folderId }?.name ?: ""))
+        }
+        val bytes = index.toString().toByteArray()
+        t.put("manifest.json", bytes.size.toLong()) { bytes.inputStream() }
+    }
+
+    private fun targets(c: Context, email: String, token: String?): List<Pair<String, () -> Target>> = listOfNotNull(
+        token?.let { t -> "Google Drive" to { DriveTarget(t, email) as Target } },
+        prefs(c).getString("tree", null)?.let { u -> "فون بیک اپ" to { FolderTarget(c, Uri.parse(u), hash(email)) as Target } })
+
+    private suspend fun silentToken(c: Context) = runCatching {
+        Identity.getAuthorizationClient(c).authorize(request()).await().takeIf { !it.hasResolution() }?.accessToken
+    }.getOrNull()
+
+    fun sync(c: Context, email: String) {
+        val app = c.applicationContext
+        scope.launch {
+            lock.withLock {
+                val all = targets(app, email, silentToken(app))
+                status = if (all.isEmpty()) "بیک اپ بند ہے: Cloud اسکرین پر Drive یا فولڈر منسلک کریں۔" else "بیک اپ جاری…"
+                if (all.isNotEmpty()) status = all.joinToString("\n") { (label, make) ->
+                    runCatching { push(app, make()); "$label: مکمل" }.getOrElse { "$label: ناکام (${it.message})" }
+                }
+            }
+        }
+    }
+
+    class Item(val key: String, val name: String, val folder: String, val size: Long, val sha: String, val open: () -> InputStream)
+
+    /** Drive first, then the phone folder; each video is listed once. */
+    suspend fun list(c: Context, email: String): List<Item> = withContext(Dispatchers.IO) {
+        targets(c, email, silentToken(c)).flatMap { (label, make) ->
+            runCatching {
+                val t = make(); val have = t.sizes(); val index = manifest(t, have)
+                index.keys().asSequence().filter { it in have }.map { k ->
+                    val o = index.getJSONObject(k)
+                    Item(k, o.getString("name"), o.optString("folder"), o.getLong("size"), o.optString("sha")) { t.read(k) }
+                }.toList()
+            }.getOrElse { status = "$label: ${it.message}"; emptyList() }
+        }.distinctBy { it.key }
+    }
+
+    suspend fun restore(c: Context, item: Item): String = withContext(Dispatchers.IO) {
+        val tmp = java.io.File(c.cacheDir, java.io.File(item.name).name)
+        try {
+            item.open().use { i -> tmp.outputStream().use { i.copyTo(it, 64 * 1024) } }
+            check(tmp.length() == item.size) { "فائل ادھوری ہے" }
+            val store = localVaultStore(c)
+            if (item.folder.isNotEmpty() && store.folders.none { it.name == item.folder }) store.createFolder(item.folder)
+            val folder = store.folders.firstOrNull { it.name == item.folder }?.id ?: VAULT_ROOT_ITEMS
+            val v = VaultCryptoStorage(c, store).import(Uri.fromFile(tmp), folder)
+            if (item.sha.isNotEmpty() && v.sha != item.sha) { store.remove(v); error("ہیش میل نہیں کھاتا") }
+            "والٹ میں بحال ہو گئی: ${item.name}"
+        } catch (e: DuplicateVideoException) { "یہ ویڈیو پہلے سے والٹ میں ہے۔" }
+        catch (e: Exception) { "بحالی ناکام: ${e.message}" }
+        finally { tmp.delete() }
+    }
+}
+
+@Composable
+fun BackupPanel(email: String) {
+    val c = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var items by remember { mutableStateOf(listOf<Backup.Item>()) }
+    var note by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    fun load() { scope.launch { busy = true; items = Backup.list(c, email); busy = false; Backup.sync(c, email) } }
+    val consent = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
+        if (r.resultCode == Activity.RESULT_OK) load() else note = "Drive کی اجازت نہیں ملی۔"
+    }
+    val folder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u ->
+        if (u != null) {
+            c.contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            Backup.prefs(c).edit().putString("tree", u.toString()).apply()
+            load()
+        }
+    }
+    LaunchedEffect(email) { load() }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Button(onClick = {
+            scope.launch {
+                try {
+                    val r = Identity.getAuthorizationClient(c).authorize(Backup.request()).await()
+                    val p = r.pendingIntent
+                    if (r.hasResolution() && p != null) consent.launch(IntentSenderRequest.Builder(p.intentSender).build()) else load()
+                } catch (e: Exception) { note = "Drive سیٹ اپ نہیں: ${e.message}" }
+            }
+        }) { Text("Google Drive بیک اپ") }
+        OutlinedButton(onClick = { folder.launch(null) }) { Text("فون بیک اپ فولڈر (Documents)") }
+        Text("فون فولڈر کی ویڈیوز Locked Vault سے باہر، دوسری ایپس کو نظر آ سکتی ہیں۔", style = MaterialTheme.typography.bodySmall)
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        Text(listOf(Backup.status, note).filter { it.isNotEmpty() }.joinToString("\n"), style = MaterialTheme.typography.bodySmall)
+        items.forEach { item ->
+            Row(Modifier.fillMaxWidth()) {
+                Text(item.name, Modifier.weight(1f), maxLines = 1)
+                Button(enabled = !busy, onClick = { scope.launch { busy = true; note = Backup.restore(c, item); busy = false } }) { Text("Restore") }
+            }
+        }
     }
 }

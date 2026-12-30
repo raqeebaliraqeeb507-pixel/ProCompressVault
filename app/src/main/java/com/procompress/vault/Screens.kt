@@ -417,6 +417,9 @@ class VaultVM(app: Application, private val saved: SavedStateHandle) : AndroidVi
         msg = if (ok) "Originals removed from gallery." else "Saved in vault. Originals were kept."
     }
 
+    fun moveToGallery(v: VaultVideo) = work {
+        withContext(Dispatchers.IO) { crypto.restore(v); store.remove(v) }; "Moved ${v.name} to Gallery."
+    }
     fun delete(v: VaultVideo) = work { withContext(Dispatchers.IO) { store.remove(v) }; "Deleted." }
     fun restore(v: VaultVideo) = work { withContext(Dispatchers.IO) { crypto.restore(v) }; "Restored a copy of ${v.name}." }
     /** Warms the OS file cache with the start of the next video. */
@@ -462,6 +465,7 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
     val total = subfolders.size + here.size + files.size
     BackHandler(current != null) { vm.openFolder(path.lastOrNull()?.parentFolderId) }
     LaunchedEffect(Unit) { vm.refresh(); vm.encryptPlain() }
+    LaunchedEffect(vm.items) { Auth.profile(act)?.let { Backup.sync(act, it.email) } }
     fun closePlayer() { playing?.let { if (it.parentFile?.name == "vault_preview") it.delete() }; playing = null }
     fun playAt(i: Int) {
         val v = playlist.getOrNull(i) ?: return
@@ -517,19 +521,27 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
                         Column(Modifier.padding(12.dp)) {
                             Text(v.name, fontWeight = FontWeight.Bold, maxLines = 1)
                             Text(fmt(v.size), style = MaterialTheme.typography.bodySmall)
-                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (v.mime.startsWith("video/")) Button(onClick = {
                                     val list = here.filter { it.mime.startsWith("video/") }
                                     vm.open(v) { playlist = list; index = list.indexOf(v); playing = it }
                                 }, enabled = !vm.busy) { Text("Play") }
                                 if (v.mime.startsWith("image/")) Button(onClick = { vm.open(v) { photo = it } }, enabled = !vm.busy) { Text("View") }
-                                OutlinedButton(enabled = !vm.busy, onClick = {
-                                    if (Build.VERSION.SDK_INT < 29 && ctx.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                                        AppState.beginPick(); storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                                    } else vm.restore(v)
-                                }) { Text("Restore") }
-                                TextButton(onClick = { moving = v }, enabled = !vm.busy) { Text("Move to Folder") }
-                                TextButton(onClick = { deleting = v }, enabled = !vm.busy) { Text("Delete") }
+                                Spacer(Modifier.weight(1f))
+                                Box {
+                                    var menu by remember { mutableStateOf(false) }
+                                    TextButton(onClick = { menu = true }, enabled = !vm.busy) { Text("⋮") }
+                                    DropdownMenu(menu, { menu = false }) {
+                                        DropdownMenuItem({ Text("Move to Folder") }, { menu = false; moving = v })
+                                        DropdownMenuItem({ Text("Move to Gallery") }, {
+                                            menu = false
+                                            if (Build.VERSION.SDK_INT < 29 && ctx.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                                                AppState.beginPick(); storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                                            } else vm.moveToGallery(v)
+                                        })
+                                        DropdownMenuItem({ Text("Delete") }, { menu = false; deleting = v })
+                                    }
+                                }
                             }
                         }
                     }
@@ -670,6 +682,7 @@ fun CloudScreen(profile: Profile?) {
                 TextButton(onClick = { refresh() }) { Text("Refresh") }
             }
             status?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            BackupPanel(profile.email)
             if (!online) Text(
                 if (!Cloud.configured(ctx)) "صرف اسی فون میں محفوظ (بیک اپ نہیں)۔ آن لائن سنک Firebase کلیدیں لگانے پر چلے گا۔"
                 else "صرف اسی فون میں محفوظ (بیک اپ نہیں)۔ آن لائن اپ لوڈ کے لیے Google یا Email سے دوبارہ سائن اِن کریں۔",

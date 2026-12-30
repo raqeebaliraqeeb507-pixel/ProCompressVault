@@ -69,6 +69,8 @@ dependencies {
     val media3 = "1.3.1"
     implementation("androidx.media3:media3-common:$media3")
     implementation("androidx.media3:media3-datasource:$media3")
+    implementation("com.google.android.gms:play-services-auth:21.2.0")
+    implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-ui:$media3")
     implementation("androidx.media3:media3-transformer:$media3")
