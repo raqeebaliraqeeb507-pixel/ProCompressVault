@@ -18,7 +18,9 @@ data class CloudFile(val name: String, val size: Long)
 /** Firebase Storage backend, initialised from strings.xml (no google-services.json needed).
  *  Swap this object for a Google Drive implementation if preferred; the UI only uses these 5 functions. */
 object Cloud {
-    fun configured(c: Context) = c.getString(R.string.firebase_api_key) != "REPLACE_ME"
+    fun configured(c: Context) = listOf(R.string.firebase_app_id, R.string.firebase_api_key,
+        R.string.firebase_project_id, R.string.firebase_storage_bucket)
+        .all { c.getString(it).let { v -> v.isNotBlank() && !v.startsWith("REPLACE_ME") } }
 
     @Synchronized
     private fun app(c: Context): FirebaseApp? {
@@ -49,13 +51,13 @@ object Cloud {
     private fun uid(c: Context) = app(c)?.let { FirebaseAuth.getInstance(it).currentUser?.uid }
 
     suspend fun list(c: Context): List<CloudFile> {
-        val u = uid(c) ?: throw Exception("Sign out and sign in again to enable Cloud")
+        val u = uid(c) ?: throw Exception("کلاؤڈ کے لیے Email sign in (آن لائن اکاؤنٹ) یا مکمل Google sign-in کریں۔")
         val r = FirebaseStorage.getInstance(app(c)!!).reference.child("users/$u").listAll().await()
         return r.items.map { CloudFile(it.name, runCatching { it.metadata.await().sizeBytes }.getOrDefault(0L)) }
     }
 
     suspend fun upload(c: Context, f: File, onProgress: (Int) -> Unit) {
-        val u = uid(c) ?: throw Exception("Not signed in to cloud")
+        val u = uid(c) ?: throw Exception("کلاؤڈ میں لاگ اِن نہیں۔ دوبارہ سائن اِن کریں۔")
         val ref = FirebaseStorage.getInstance(app(c)!!).reference.child("users/$u/${f.name}")
         suspendCancellableCoroutine<Unit> { cont ->
             val task = ref.putFile(Uri.fromFile(f))

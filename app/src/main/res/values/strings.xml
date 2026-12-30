@@ -1,10 +1,16 @@
 <resources>
     <string name="app_name">ProCompress Vault</string>
-    <!-- Google Cloud Console: OAuth *Web* client ID (used by Gmail sign-in) -->
+    <!-- Either put google-services.json in app/ (fills these automatically),
+         or replace each REPLACE_ME below with the value from Firebase Console. -->
+
+    <!-- 1. Authentication > Sign-in method > Google > Web SDK configuration > Web client ID -->
     <string name="default_web_client_id" translatable="false">REPLACE_ME.apps.googleusercontent.com</string>
-    <!-- Firebase project settings (Storage + Auth with Google provider enabled) -->
+    <!-- 2. Project settings > General > Your apps > App ID (1:123:android:abc) -->
     <string name="firebase_app_id" translatable="false">REPLACE_ME</string>
+    <!-- 3. Project settings > General > Web API Key -->
     <string name="firebase_api_key" translatable="false">REPLACE_ME</string>
+    <!-- 4. Project settings > General > Project ID -->
     <string name="firebase_project_id" translatable="false">REPLACE_ME</string>
+    <!-- 5. Storage > bucket name, without gs:// -->
     <string name="firebase_storage_bucket" translatable="false">REPLACE_ME.appspot.com</string>
 </resources>

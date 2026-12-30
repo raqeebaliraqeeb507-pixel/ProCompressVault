@@ -30,6 +30,31 @@ android {
     composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
     packaging { resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" } }
 }
+// app/google-services.json (if present) overrides the Firebase strings in res/values/strings.xml.
+val gsFile = file("google-services.json")
+if (gsFile.exists()) {
+    fun Any?.obj(k: String): Any? = (this as? Map<*, *>)?.get(k)
+    fun Any?.list(): List<Any?> = this as? List<*> ?: emptyList<Any?>()
+    val json: Any? = groovy.json.JsonSlurper().parse(gsFile)
+    val client = json.obj("client").list().firstOrNull {
+        it.obj("client_info").obj("android_client_info").obj("package_name") == "com.procompress.vault"
+    } ?: throw GradleException("google-services.json has no Android app for com.procompress.vault")
+    val oauth = client.obj("oauth_client").list() +
+        client.obj("services").obj("appinvite_service").obj("other_platform_oauth_client").list()
+    val values = mapOf(
+        "default_web_client_id" to oauth.firstOrNull { (it.obj("client_type") as? Number)?.toInt() == 3 }.obj("client_id"),
+        "firebase_app_id" to client.obj("client_info").obj("mobilesdk_app_id"),
+        "firebase_api_key" to client.obj("api_key").list().firstOrNull().obj("current_key"),
+        "firebase_project_id" to json.obj("project_info").obj("project_id"),
+        "firebase_storage_bucket" to json.obj("project_info").obj("storage_bucket"),
+    )
+    val lines = values.entries.mapNotNull { (k, v) -> (v as? String)?.let { "    <string name=\"$k\" translatable=\"false\">$it</string>" } }
+    val resDir = rootProject.file(".gradle/firebase-res")
+    resDir.resolve("values").mkdirs()
+    resDir.resolve("values/firebase.xml").writeText(lines.joinToString("\n", "<resources>\n", "\n</resources>\n"))
+    listOf("debug", "release").forEach { android.sourceSets.getByName(it).res.srcDir(resDir) }
+}
+
 dependencies {
     implementation("com.startapp:inapp-sdk:5.1.0")
     implementation(platform("androidx.compose:compose-bom:2024.06.00"))
