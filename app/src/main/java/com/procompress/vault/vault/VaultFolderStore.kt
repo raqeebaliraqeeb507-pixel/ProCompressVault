@@ -11,7 +11,8 @@ import java.util.UUID
 fun interface VaultSyncHook { fun onIndexChanged(accountId: String, json: String) }
 
 data class VaultFolder(val id: String, val name: String, val parentFolderId: String? = null)
-data class VaultVideo(val id: String, val folderId: String, val name: String, val mime: String, val size: Long)
+data class VaultVideo(val id: String, val folderId: String, val name: String, val mime: String, val size: Long,
+    val origSha: String = "", val sha: String = "")
 
 /** folderId used for items that sit directly in the vault root. */
 const val VAULT_ROOT_ITEMS = "imports"
@@ -29,7 +30,7 @@ class VaultFolderStore(context: Context, private val accountId: String, private 
             folders = List(f.length()) { f.getJSONObject(it).run { VaultFolder(getString("id"), getString("name"), optString("parentFolderId").ifEmpty { null }) } }
             val v = o.getJSONArray("videos")
             videos = List(v.length()) {
-                v.getJSONObject(it).run { VaultVideo(getString("id"), getString("folderId"), getString("name"), getString("mime"), getLong("size")) }
+                v.getJSONObject(it).run { VaultVideo(getString("id"), getString("folderId"), getString("name"), getString("mime"), getLong("size"), optString("origSha"), optString("sha")) }
             }
         }
     }
@@ -61,6 +62,7 @@ class VaultFolderStore(context: Context, private val accountId: String, private 
         File(root, id).delete() // only succeeds if the directory is empty
     }
     @Synchronized fun add(v: VaultVideo) { videos = videos + v; save() }
+    @Synchronized fun update(v: VaultVideo) { videos = videos.map { if (it.id == v.id) v else it }; save() }
     @Synchronized fun remove(v: VaultVideo) { videos = videos.filter { it.id != v.id }; save(); file(v).delete() }
     @Synchronized fun move(v: VaultVideo, folderId: String) {
         val moved = v.copy(folderId = folderId)
@@ -76,6 +78,7 @@ class VaultFolderStore(context: Context, private val accountId: String, private 
             .put("folders", JSONArray(folders.map { JSONObject().put("id", it.id).put("name", it.name).putOpt("parentFolderId", it.parentFolderId) }))
             .put("videos", JSONArray(videos.map {
                 JSONObject().put("id", it.id).put("folderId", it.folderId).put("name", it.name).put("mime", it.mime).put("size", it.size)
+                    .put("origSha", it.origSha).put("sha", it.sha)
             })).toString()
         val out = index.startWrite()
         try { out.write(json.toByteArray()); index.finishWrite(out) } catch (e: Exception) { index.failWrite(out); throw e }

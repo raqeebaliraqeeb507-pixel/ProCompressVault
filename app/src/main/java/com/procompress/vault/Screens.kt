@@ -27,6 +27,19 @@ import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -47,7 +60,9 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.fragment.app.FragmentActivity
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.launch
 import java.io.File
@@ -57,7 +72,14 @@ fun VideoPlayer(uri: Uri, muted: Boolean, modifier: Modifier = Modifier, autoPla
     val ended by rememberUpdatedState(onEnded)
     val ctx = LocalContext.current
     val player = remember(uri, muted) {
-        ExoPlayer.Builder(ctx).build().apply {
+        val builder = ExoPlayer.Builder(ctx)
+        // autoPlay is the vault player: start after a small local buffer.
+        if (autoPlay) builder.setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(1500, 15000, 250, 500).build())
+        if (uri.path?.endsWith(".bin") == true) {
+            val crypto = VaultCryptoStorage(ctx, VaultFolderStore(ctx, "local") { _, _ -> })
+            builder.setMediaSourceFactory(ProgressiveMediaSource.Factory(crypto.streamingSource()))
+        }
+        builder.build().apply {
             setMediaItem(MediaItem.fromUri(uri)); volume = if (muted) 0f else 1f; playWhenReady = autoPlay; prepare()
         }
     }
@@ -70,6 +92,63 @@ fun VideoPlayer(uri: Uri, muted: Boolean, modifier: Modifier = Modifier, autoPla
     }
     AndroidView(factory = { PlayerView(it).apply { this.player = player } }, update = { it.player = player }, modifier = modifier)
 }
+
+// ---------------- 3D style ----------------
+// These same-package Card/Button names take priority over the material3.* import.
+@Composable
+private fun Modifier.raised(shape: Shape, top: Color, bottom: Color, enabled: Boolean = true): Modifier {
+    var down by remember { mutableStateOf(false) }
+    val press by animateFloatAsState(if (down && enabled) 1f else 0f, label = "press")
+    return this
+        .graphicsLayer { scaleX = 1f - 0.04f * press; scaleY = scaleX; rotationX = 6f * press; alpha = if (enabled) 1f else 0.45f }
+        .shadow(if (enabled) 6.dp else 0.dp, shape)
+        .background(Brush.verticalGradient(listOf(top, bottom)), shape)
+        .border(1.dp, Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.55f), Color.Black.copy(alpha = 0.2f))), shape)
+        .pointerInput(Unit) {
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false); down = true
+                waitForUpOrCancellation(); down = false
+            }
+        }
+}
+
+@Composable
+internal fun Card(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    val c = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(16.dp)
+    androidx.compose.material3.Card(
+        modifier.raised(shape, lerp(c.surface, c.primary, 0.08f), lerp(c.surface, c.tertiary, 0.22f)),
+        shape = shape, colors = CardDefaults.cardColors(containerColor = Color.Transparent, contentColor = c.onSurface),
+        content = content)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun Button3D(onClick: () -> Unit, modifier: Modifier, enabled: Boolean, padding: PaddingValues,
+                     base: Color, ink: Color, content: @Composable RowScope.() -> Unit) {
+    androidx.compose.material3.Button(
+        onClick,
+        modifier.minimumInteractiveComponentSize().raised(CircleShape, lerp(base, Color.White, 0.15f), lerp(base, Color.Black, 0.18f), enabled),
+        enabled = enabled, contentPadding = padding,
+        colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent, contentColor = ink,
+            disabledContainerColor = Color.Transparent, disabledContentColor = ink),
+        content = content)
+}
+
+@Composable
+internal fun Button(onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true,
+                    contentPadding: PaddingValues = ButtonDefaults.ContentPadding, content: @Composable RowScope.() -> Unit) =
+    Button3D(onClick, modifier, enabled, contentPadding, MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.onPrimary, content)
+
+@Composable
+internal fun OutlinedButton(onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true,
+                            contentPadding: PaddingValues = ButtonDefaults.ContentPadding, content: @Composable RowScope.() -> Unit) =
+    Button3D(onClick, modifier, enabled, contentPadding, MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer, content)
+
+@Composable
+internal fun FilledTonalButton(onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true,
+                               contentPadding: PaddingValues = ButtonDefaults.ContentPadding, content: @Composable RowScope.() -> Unit) =
+    Button3D(onClick, modifier, enabled, contentPadding, MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer, content)
 
 // ---------------- Compress (batch) ----------------
 private fun deleteOriginals(c: Context, uris: List<Uri>, launch: (IntentSender) -> Unit, done: (Boolean) -> Unit) {
@@ -303,13 +382,15 @@ class VaultVM(app: Application, private val saved: SavedStateHandle) : AndroidVi
         if (plain.isEmpty() || busy) return
         work {
             var failed = 0
+            var duplicate: String? = null
             for (f in plain) {
                 try {
                     withContext(Dispatchers.IO) { crypto.import(Uri.fromFile(f), VAULT_ROOT_ITEMS); f.delete() }
                     items = store.videos
-                } catch (e: Exception) { failed++ }
+                } catch (e: DuplicateVideoException) { f.delete(); duplicate = e.message }
+                catch (e: Exception) { failed++ }
             }
-            if (failed == 0) "Encrypted ${plain.size} video(s) from Compress." else "$failed video(s) could not be encrypted and were kept."
+            duplicate ?: if (failed == 0) "Encrypted ${plain.size} video(s) from Compress." else "$failed video(s) could not be encrypted and were kept."
         }
     }
 
@@ -320,14 +401,17 @@ class VaultVM(app: Application, private val saved: SavedStateHandle) : AndroidVi
         work {
             val errors = mutableListOf<String>()
             var kept = 0
+            var duplicates = 0
+            var duplicateMsg = ""
             for (u in uris) {
                 try {
                     withContext(Dispatchers.IO) { crypto.import(u, target) }
                     items = store.videos
                     if (remove) GalleryRemover.mediaUri(u)?.let { pending.add(it) } ?: kept++
-                } catch (e: Exception) { errors.add("${nameOf(u)}: ${e.message ?: "import failed"}") }
+                } catch (e: DuplicateVideoException) { duplicates++; duplicateMsg = "\n${e.message}" }
+                catch (e: Exception) { errors.add("${nameOf(u)}: ${e.message ?: "import failed"}") }
             }
-            val summary = "Added ${uris.size - errors.size} of ${uris.size}." +
+            val summary = "Added ${uris.size - errors.size - duplicates} of ${uris.size}." + duplicateMsg +
                 (if (kept > 0) " Delete $kept original(s) yourself." else "") +
                 errors.joinToString("") { "\nCould not import $it" }
             removePending(summary)
@@ -346,9 +430,14 @@ class VaultVM(app: Application, private val saved: SavedStateHandle) : AndroidVi
 
     fun delete(v: VaultVideo) = work { withContext(Dispatchers.IO) { store.remove(v) }; "Deleted." }
     fun restore(v: VaultVideo) = work { withContext(Dispatchers.IO) { crypto.restore(v) }; "Restored a copy of ${v.name}." }
+    /** Warms the OS file cache with the start of the next video. */
+    suspend fun preload(v: VaultVideo) = withContext(Dispatchers.IO) {
+        runCatching { store.file(v).inputStream().use { it.read(ByteArray(512 * 1024)) } }
+        Unit
+    }
     fun open(v: VaultVideo, onReady: (File) -> Unit) = work {
         val out = withContext(Dispatchers.IO) {
-            if (v.mime.startsWith("video/")) return@withContext crypto.playable(v)
+            if (v.mime.startsWith("video/")) return@withContext store.file(v).also { check(it.exists()) { "File missing" } }
             val dir = File(getApplication<Application>().cacheDir, "vault_preview").apply { deleteRecursively(); mkdirs() }
             File(dir, v.id).also { f -> f.outputStream().use { crypto.decrypt(store.file(v), it) } }
         }
@@ -389,6 +478,7 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
         val v = playlist.getOrNull(i) ?: return
         vm.open(v) { if (playing != null) { index = i; playing = it } }
     }
+    LaunchedEffect(playing, index) { if (playing != null) playlist.getOrNull(index + 1)?.let { vm.preload(it) } }
     val storagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         AppState.picking = false
         vm.msg = if (it) "Permission granted. Tap Restore again." else "Storage permission denied."

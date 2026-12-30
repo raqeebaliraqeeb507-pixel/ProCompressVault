@@ -177,7 +177,10 @@ class CompressVM(app: Application) : AndroidViewModel(app) {
     private fun finish(info: VideoInfo, out: File, i: Int) {
         progress = 100
         viewModelScope.launch {
-            val u = withContext(Dispatchers.IO) { Vault.saveToGallery(getApplication(), out, info.sizeBytes) }
+            val u = withContext(Dispatchers.IO) {
+                com.procompress.vault.vault.OriginalHashes.record(getApplication(), out.name, info.uri)
+                Vault.saveToGallery(getApplication(), out, info.sizeBytes)
+            }
             if (running) { done = done + Done(info, out, u); next(i + 1) }
         }
     }

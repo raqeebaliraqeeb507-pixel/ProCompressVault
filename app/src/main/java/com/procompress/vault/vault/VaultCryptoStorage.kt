@@ -13,6 +13,13 @@ import android.security.keystore.KeyProperties
 import java.io.*
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.DigestInputStream
+import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceException
+import androidx.media3.datasource.DataSpec
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -23,6 +30,29 @@ import java.nio.ByteBuffer
 
 private const val CHUNK = 1 shl 20
 private const val ALIAS = "procompress_vault_master"
+
+private const val HASH_BUF = 64 * 1024
+
+class DuplicateVideoException : Exception("یہ ویڈیو پہلے سے والٹ میں موجود ہے، اس لیے دوسری کاپی حذف کر دی گئی ہے۔")
+
+private fun MessageDigest.hex() = digest().joinToString("") { "%02x".format(it) }
+
+private fun sha256(input: InputStream): String {
+    val d = MessageDigest.getInstance("SHA-256")
+    val buf = ByteArray(HASH_BUF)
+    while (true) { val n = input.read(buf); if (n < 0) break; d.update(buf, 0, n) }
+    return d.hex()
+}
+
+/** SHA-256 of the pre-compression original, keyed by the compressed output's file name. */
+object OriginalHashes {
+    private fun p(c: Context) = c.getSharedPreferences("orig_hash", Context.MODE_PRIVATE)
+    fun record(c: Context, outName: String, source: Uri) {
+        runCatching { c.contentResolver.openInputStream(source)!!.use { p(c).edit().putString(outName, sha256(it)).apply() } }
+    }
+    fun get(c: Context, name: String): String? = p(c).getString(name, null)
+    fun remove(c: Context, name: String) = p(c).edit().remove(name).apply()
+}
 
 /** Per-file AES key (wrapped by a Keystore key), 1 MiB AES-GCM chunks so large videos never sit in memory. */
 class VaultCryptoStorage(private val context: Context, private val store: VaultFolderStore) {
@@ -62,9 +92,18 @@ class VaultCryptoStorage(private val context: Context, private val store: VaultF
         var video = VaultVideo(UUID.randomUUID().toString(), folderId, name, mime, 0)
         if (mime.startsWith("video/")) {
             val plain = store.plain(video)
-            writeAtomic(plain, expected) { out -> context.contentResolver.openInputStream(uri)!!.buffered().use { it.copyTo(out, CHUNK) } }
-            video = video.copy(size = plain.length())
-            try { store.add(video) } catch (e: Exception) { plain.delete(); throw e }
+            val digest = MessageDigest.getInstance("SHA-256")
+            writeAtomic(plain, expected) { out ->
+                DigestInputStream(context.contentResolver.openInputStream(uri)!!, digest).use { it.copyTo(out, HASH_BUF) }
+            }
+            val sha = digest.hex()
+            val original = if (uri.scheme == "file") OriginalHashes.get(context, name) else null
+            video = video.copy(size = plain.length(), origSha = original ?: sha, sha = sha)
+            try {
+                if (isDuplicate(sha, video.size)) throw DuplicateVideoException()
+                store.add(video)
+            } catch (e: Exception) { plain.delete(); throw e }
+            if (original != null) OriginalHashes.remove(context, name)
             return video
         }
         val target = store.file(video).apply { parentFile!!.mkdirs() }
@@ -107,6 +146,93 @@ class VaultCryptoStorage(private val context: Context, private val store: VaultF
         } catch (e: Exception) {
             temp.delete(); target.delete()
             throw e
+        }
+    }
+
+    /** Matches by hash only; size just decides whether an old record without hashes needs hashing. */
+    private fun isDuplicate(sha: String, size: Long): Boolean = store.videos.any { v ->
+        if (!v.mime.startsWith("video/") || !store.file(v).exists()) return@any false
+        if (v.sha.isNotEmpty()) return@any sha == v.sha || sha == v.origSha
+        if (v.size != size) return@any false
+        val old = runCatching { storedSha(v) }.getOrNull() ?: return@any false
+        store.update(v.copy(origSha = old, sha = old))
+        old == sha
+    }
+
+    private fun storedSha(v: VaultVideo): String {
+        val f = store.file(v)
+        if (f == store.plain(v)) return f.inputStream().use { sha256(it) }
+        val d = MessageDigest.getInstance("SHA-256")
+        decrypt(f, object : OutputStream() {
+            override fun write(b: Int) = d.update(b.toByte())
+            override fun write(b: ByteArray, off: Int, len: Int) = d.update(b, off, len)
+        })
+        return d.hex()
+    }
+
+    /** Plays a legacy encrypted file by decrypting only the 1 MiB chunk being read. */
+    fun streamingSource(): DataSource.Factory = DataSource.Factory { ChunkedSource() }
+
+    private inner class ChunkedSource : BaseDataSource(false) {
+        private var file: RandomAccessFile? = null
+        private var uri: Uri? = null
+        private lateinit var key: ByteArray
+        private var header = 0L
+        private var chunks = 0L
+        private var pos = 0L
+        private var left = 0L
+        private var cached = -1L
+        private var plain = ByteArray(0)
+
+        override fun open(dataSpec: DataSpec): Long {
+            uri = dataSpec.uri
+            transferInitializing(dataSpec)
+            val f = RandomAccessFile(dataSpec.uri.path!!, "r").also { file = it }
+            val iv = ByteArray(12).also { f.readFully(it) }
+            val wrapped = ByteArray(f.readInt()).also { f.readFully(it) }
+            key = Cipher.getInstance("AES/GCM/NoPadding")
+                .apply { init(Cipher.DECRYPT_MODE, master(), GCMParameterSpec(128, iv)) }.doFinal(wrapped)
+            header = f.filePointer
+            val record = CHUNK + 21L // 1 flag + 4 length + data + 16 tag
+            val body = f.length() - header
+            chunks = (body + record - 1) / record
+            val total = body - chunks * 21
+            pos = dataSpec.position
+            if (pos > total) throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+            left = if (dataSpec.length == C.LENGTH_UNSET.toLong()) total - pos else dataSpec.length
+            transferStarted(dataSpec)
+            return left
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            if (length == 0) return 0
+            if (left == 0L) return C.RESULT_END_OF_INPUT
+            val i = pos / CHUNK
+            if (i != cached) {
+                val f = file!!
+                f.seek(header + i * (CHUNK + 21L))
+                val last = f.readBoolean()
+                val enc = ByteArray(f.readInt()).also { f.readFully(it) }
+                if (last != (i == chunks - 1)) throw IOException("Damaged vault file")
+                plain = chunkCipher(Cipher.DECRYPT_MODE, key, i, last).doFinal(enc)
+                cached = i
+            }
+            val from = (pos % CHUNK).toInt()
+            val n = minOf(length.toLong(), left, (plain.size - from).toLong()).toInt()
+            if (n <= 0) return C.RESULT_END_OF_INPUT
+            System.arraycopy(plain, from, buffer, offset, n)
+            pos += n; left -= n
+            bytesTransferred(n)
+            return n
+        }
+
+        override fun getUri() = uri
+
+        override fun close() {
+            cached = -1
+            file?.close()
+            if (file != null) { file = null; transferEnded() }
+            uri = null
         }
     }
 
