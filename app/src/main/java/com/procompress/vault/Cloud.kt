@@ -1,5 +1,7 @@
 package com.procompress.vault
 
+import androidx.compose.ui.Modifier
+
 import android.app.Activity
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
