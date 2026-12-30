@@ -642,17 +642,24 @@ fun CloudScreen(profile: Profile?) {
     var upName by remember { mutableStateOf<String?>(null) }
     var upPct by remember { mutableIntStateOf(0) }
 
+    val uid = Auth.accountUid(ctx, profile.email)
+    val online = Cloud.userId(ctx, profile.email) != null
+
     fun refresh() {
         scope.launch {
+            if (!online) {
+                cloud = withContext(Dispatchers.IO) { LocalLibrary.files(ctx, uid).map { CloudFile(it.name, it.length()) } }
+                status = null
+                return@launch
+            }
             if (!Auth.online(ctx)) { status = "Offline — cloud unavailable. Local files are safe."; return@launch }
-            if (!Cloud.configured(ctx)) { status = "Add your Firebase keys in res/values/strings.xml to enable Cloud."; return@launch }
             try { cloud = Cloud.list(ctx); status = null } catch (e: Exception) { status = e.message ?: "Could not load cloud library" }
         }
     }
     LaunchedEffect(profile) { refresh() }
     val local = remember(rev) {
-        (Vault.compressedDir(ctx).listFiles().orEmpty().toList() + Vault.plainFiles(ctx))
-            .filter { it.isFile }.sortedByDescending { it.lastModified() }
+        (Vault.compressedDir(ctx).listFiles().orEmpty().toList() + Vault.plainFiles(ctx) + LocalLibrary.files(ctx, uid))
+            .filter { it.isFile }.distinctBy { it.name }.sortedByDescending { it.lastModified() }
     }
     val cloudNames = cloud.map { it.name }.toSet()
 
@@ -663,6 +670,10 @@ fun CloudScreen(profile: Profile?) {
                 TextButton(onClick = { refresh() }) { Text("Refresh") }
             }
             status?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            if (!online) Text(
+                if (!Cloud.configured(ctx)) "صرف اسی فون میں محفوظ (بیک اپ نہیں)۔ آن لائن سنک Firebase کلیدیں لگانے پر چلے گا۔"
+                else "صرف اسی فون میں محفوظ (بیک اپ نہیں)۔ آن لائن اپ لوڈ کے لیے Google یا Email سے دوبارہ سائن اِن کریں۔",
+                style = MaterialTheme.typography.bodySmall)
         }
         if (local.isEmpty()) item { Text("No compressed videos yet.") }
         items(local, key = { it.absolutePath }) { f ->
@@ -674,13 +685,19 @@ fun CloudScreen(profile: Profile?) {
                         LinearProgressIndicator(progress = { upPct / 100f }, modifier = Modifier.fillMaxWidth())
                         Text("Uploading $upPct%")
                     } else if (f.name in cloudNames) {
-                        Text("☁ Backed up")
-                        OutlinedButton(onClick = { f.delete(); rev++ }) { Text("Remove Local Copy") }
+                        if (online) {
+                            Text("☁ Backed up")
+                            OutlinedButton(onClick = { f.delete(); rev++ }) { Text("Remove Local Copy") }
+                        } else Text("📱 Saved on this phone (not online)")
                     } else {
                         Button(enabled = upName == null, onClick = {
                             scope.launch {
                                 upName = f.name; upPct = 0
-                                try { Cloud.upload(ctx, f) { upPct = it }; refresh() }
+                                try {
+                                    if (online) Cloud.upload(ctx, f) { upPct = it }
+                                    else withContext(Dispatchers.IO) { LocalLibrary.add(ctx, uid, f) }
+                                    status = null; rev++; refresh()
+                                }
                                 catch (e: Exception) { status = "Upload failed: ${e.message}" }
                                 upName = null
                             }
@@ -689,7 +706,7 @@ fun CloudScreen(profile: Profile?) {
                 }
             }
         }
-        item { Spacer(Modifier.height(8.dp)); Text("Cloud library (${cloud.size})", style = MaterialTheme.typography.titleMedium) }
+        item { Spacer(Modifier.height(8.dp)); Text(if (online) "Cloud library (${cloud.size})" else "Cloud library — on this phone (${cloud.size})", style = MaterialTheme.typography.titleMedium) }
         items(cloud, key = { "c_" + it.name }) { c ->
             ListItem(headlineContent = { Text(c.name, maxLines = 1) }, supportingContent = { Text(fmt(c.size)) })
         }

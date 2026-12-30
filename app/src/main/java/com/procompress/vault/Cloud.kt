@@ -35,6 +35,11 @@ object Cloud {
         return FirebaseApp.initializeApp(c.applicationContext, o, "vault")
     }
 
+    /** Firebase UID, only if Firebase's restored session belongs to this email. Null when keys are missing. */
+    fun userId(c: Context, email: String): String? = runCatching {
+        app(c)?.let { FirebaseAuth.getInstance(it).currentUser }?.takeIf { it.email.equals(email, ignoreCase = true) }?.uid
+    }.getOrNull()
+
     suspend fun firebaseSignIn(c: Context, idToken: String) {
         val a = app(c) ?: return
         FirebaseAuth.getInstance(a).signInWithCredential(GoogleAuthProvider.getCredential(idToken, null)).await()
@@ -66,5 +71,21 @@ object Cloud {
                 .addOnFailureListener { cont.resumeWithException(it) }
             cont.invokeOnCancellation { task.cancel() }
         }
+    }
+}
+
+/** On-phone library used while online cloud isn't available. It is not a backup: uninstalling removes it. */
+object LocalLibrary {
+    private fun dir(c: Context, uid: String) = File(c.filesDir, "cloud_library/$uid").apply { mkdirs() }
+
+    fun files(c: Context, uid: String): List<File> =
+        dir(c, uid).listFiles().orEmpty().filter { it.isFile && !it.name.endsWith(".part") }
+
+    fun add(c: Context, uid: String, source: File) {
+        val part = File(dir(c, uid), source.name + ".part")
+        try {
+            source.copyTo(part, overwrite = true, bufferSize = 64 * 1024)
+            check(part.length() == source.length() && part.renameTo(File(dir(c, uid), source.name))) { "Copy incomplete" }
+        } finally { part.delete() }
     }
 }

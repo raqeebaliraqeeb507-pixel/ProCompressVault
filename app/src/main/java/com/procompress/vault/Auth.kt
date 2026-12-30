@@ -43,7 +43,19 @@ object Auth {
     fun profile(c: Context): Profile? {
         val p = prefs(c)
         val e = p.getString("email", null) ?: return null
+        accountUid(c, e)
         return Profile(p.getString("name", e) ?: e, e, p.getString("avatar", null), p.getString("idToken", null))
+    }
+
+    /** Permanent id for this account: the Firebase UID when signed in there, else one derived from the email. */
+    fun accountUid(c: Context, email: String): String {
+        val p = prefs(c)
+        val id = Cloud.userId(c, email)
+            ?: p.getString("uid", null)?.takeIf { p.getString("uidEmail", null) == email }
+            ?: ("local_" + java.security.MessageDigest.getInstance("SHA-256")
+                .digest(email.lowercase().toByteArray()).take(16).joinToString("") { "%02x".format(it) })
+        p.edit().putString("uid", id).putString("uidEmail", email).apply()
+        return id
     }
 
     fun online(c: Context): Boolean {
