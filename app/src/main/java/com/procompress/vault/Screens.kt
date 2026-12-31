@@ -13,6 +13,9 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.procompress.vault.vault.*
+import com.procompress.vault.ui.vault.BackupControls
+import com.procompress.vault.ui.vault.SyncBadge
+import com.procompress.vault.ui.vault.VaultPlayer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import android.content.Context
@@ -368,7 +371,14 @@ class VaultVM(app: Application, private val saved: SavedStateHandle) : AndroidVi
         work { withContext(Dispatchers.IO) { store.createFolder(name, parent) }; "Folder created." }
     }
     fun deleteFolder(f: VaultFolder) = work {
-        withContext(Dispatchers.IO) { store.deleteFolder(f.id) }; "Folder deleted. Its contents moved to ${pathOf(f.parentFolderId)}."
+        withContext(Dispatchers.IO) { VaultSync.markFolderDeleted(getApplication(), f.id); store.deleteFolder(f.id) }
+        "Folder deleted. Its contents moved to ${pathOf(f.parentFolderId)}."
+    }
+    fun renameFolder(f: VaultFolder, name: String) = work {
+        withContext(Dispatchers.IO) { store.renameFolder(f.id, name) }; "Folder renamed."
+    }
+    fun restoreVault(email: String) {
+        viewModelScope.launch { Backup.restoreAll(getApplication(), email); refresh() }
     }
     fun move(v: VaultVideo, target: String?) = work {
         withContext(Dispatchers.IO) { store.move(v, target ?: VAULT_ROOT_ITEMS) }; "Moved to ${pathOf(target)}."
@@ -426,11 +436,9 @@ class VaultVM(app: Application, private val saved: SavedStateHandle) : AndroidVi
         msg = if (ok) "Originals removed from gallery." else "Saved in vault. Originals were kept."
     }
 
-    fun moveToGallery(v: VaultVideo) = work {
-        withContext(Dispatchers.IO) { crypto.restore(v); store.remove(v) }; "Moved ${v.name} to Gallery."
+    fun delete(v: VaultVideo) = work {
+        withContext(Dispatchers.IO) { VaultSync.markDeleted(getApplication(), v); store.remove(v) }; "Deleted."
     }
-    fun delete(v: VaultVideo) = work { withContext(Dispatchers.IO) { store.remove(v) }; "Deleted." }
-    fun restore(v: VaultVideo) = work { withContext(Dispatchers.IO) { crypto.restore(v) }; "Restored a copy of ${v.name}." }
     /** Warms the OS file cache with the start of the next video. */
     suspend fun preload(v: VaultVideo) = withContext(Dispatchers.IO) {
         runCatching { store.file(v).inputStream().use { it.read(ByteArray(512 * 1024)) } }
@@ -438,7 +446,7 @@ class VaultVM(app: Application, private val saved: SavedStateHandle) : AndroidVi
     }
     fun open(v: VaultVideo, onReady: (File) -> Unit) = work {
         val out = withContext(Dispatchers.IO) {
-            if (v.mime.startsWith("video/")) return@withContext store.file(v).also { check(it.exists()) { "File missing" } }
+            if (v.mime.startsWith("video/")) return@withContext crypto.toPcv(v)
             val dir = File(getApplication<Application>().cacheDir, "vault_preview").apply { deleteRecursively(); mkdirs() }
             File(dir, v.id).also { f -> f.outputStream().use { crypto.decrypt(store.file(v), it) } }
         }
@@ -459,6 +467,7 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
     var sheet by remember { mutableStateOf(false) }
     var naming by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<VaultFolder?>(null) }
+    var renaming by remember { mutableStateOf<VaultFolder?>(null) }
     var moving by remember { mutableStateOf<VaultVideo?>(null) }
     val current = vm.folderId
     val path = remember(vm.folders, current) {
@@ -501,6 +510,7 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
                 Text("🔓 $total item(s) here", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                 OutlinedButton(onClick = { AppState.unlocked = false }) { Text("Lock") }
             }
+            BackupControls { Auth.profile(act)?.let { vm.restoreVault(it.email) } }
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
                 if (current != null) TextButton(onClick = { vm.openFolder(path.lastOrNull()?.parentFolderId) }) { Text("← Back") }
                 if (current == null) Text("Vault", fontWeight = FontWeight.Bold)
@@ -523,6 +533,7 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
                     Card(Modifier.fillMaxWidth().clickable { vm.openFolder(f.id) }) {
                         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text("📁 ${f.name}", Modifier.weight(1f), fontWeight = FontWeight.Bold, maxLines = 1)
+                            TextButton(onClick = { renaming = f }, enabled = !vm.busy) { Text("Rename") }
                             TextButton(onClick = { removing = f }, enabled = !vm.busy) { Text("Delete") }
                         }
                     }
@@ -532,6 +543,7 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
                         Column(Modifier.padding(12.dp)) {
                             Text(v.name, fontWeight = FontWeight.Bold, maxLines = 1)
                             Text(fmt(v.size), style = MaterialTheme.typography.bodySmall)
+                            if (v.mime.startsWith("video/")) SyncBadge(v)
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (v.mime.startsWith("video/")) Button(onClick = {
                                     val list = here.filter { it.mime.startsWith("video/") }
@@ -544,12 +556,6 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
                                     TextButton(onClick = { menu = true }, enabled = !vm.busy) { Text("⋮") }
                                     DropdownMenu(menu, { menu = false }) {
                                         DropdownMenuItem({ Text("Move to Folder") }, { menu = false; moving = v })
-                                        DropdownMenuItem({ Text("Move to Gallery") }, {
-                                            menu = false
-                                            if (Build.VERSION.SDK_INT < 29 && ctx.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                                                AppState.beginPick(); storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                                            } else vm.moveToGallery(v)
-                                        })
                                         DropdownMenuItem({ Text("Delete") }, { menu = false; deleting = v })
                                     }
                                 }
@@ -564,9 +570,6 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
                             Text(fmt(f.length()), style = MaterialTheme.typography.bodySmall)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(onClick = { playlist = emptyList(); playing = f }) { Text("Play") }
-                                OutlinedButton(onClick = {
-                                    if (Vault.saveToGallery(ctx, f) != null) { f.delete(); rev++; vm.msg = "Restored to Gallery." } else vm.msg = "Restore needs Android 10+."
-                                }) { Text("Restore") }
                                 TextButton(onClick = { f.delete(); rev++ }) { Text("Delete") }
                             }
                         }
@@ -598,6 +601,13 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
             text = { OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true) },
             confirmButton = { TextButton({ naming = false; vm.newFolder(name) }, enabled = name.isNotBlank() && !vm.busy) { Text("Create") } },
             dismissButton = { TextButton({ naming = false }) { Text("Cancel") } })
+    }
+    renaming?.let { f ->
+        var name by remember(f.id) { mutableStateOf(f.name) }
+        AlertDialog(onDismissRequest = { renaming = null }, title = { Text("Rename folder") },
+            text = { OutlinedTextField(name, { name = it }, singleLine = true) },
+            confirmButton = { TextButton({ renaming = null; vm.renameFolder(f, name) }, enabled = name.isNotBlank() && !vm.busy) { Text("Save") } },
+            dismissButton = { TextButton({ renaming = null }) { Text("Cancel") } })
     }
     removing?.let { f ->
         AlertDialog(onDismissRequest = { removing = null }, title = { Text("Delete folder ${f.name}?") },
@@ -634,15 +644,8 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
     playing?.let { f ->
         Dialog(onDismissRequest = { closePlayer() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             Surface(Modifier.fillMaxSize()) {
-                Column(Modifier.fillMaxSize()) {
-                    VideoPlayer(Uri.fromFile(f), false, Modifier.fillMaxWidth().weight(1f), autoPlay = true) { playAt(index + 1) }
-                    if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    if (playlist.size > 1) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        OutlinedButton(onClick = { playAt(index - 1) }, enabled = !vm.busy && index > 0, modifier = Modifier.weight(1f)) { Text("⏮ Previous") }
-                        Button(onClick = { playAt(index + 1) }, enabled = !vm.busy && index < playlist.lastIndex, modifier = Modifier.weight(1f)) { Text("Next ⏭") }
-                    }
-                    Button(onClick = { closePlayer() }, modifier = Modifier.fillMaxWidth().padding(12.dp)) { Text("Close") }
-                }
+                VaultPlayer(f, hasPrevious = !vm.busy && index > 0, hasNext = index < playlist.lastIndex,
+                    onPrevious = { playAt(index - 1) }, onNext = { playAt(index + 1) }, onClose = { closePlayer() })
             }
         }
     }

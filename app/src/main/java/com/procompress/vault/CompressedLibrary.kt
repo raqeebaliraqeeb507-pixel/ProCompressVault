@@ -57,8 +57,9 @@ fun galleryVideos(c: Context): List<GalleryVideo> {
 
 class BackupWorker(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
-        val email = Auth.profile(applicationContext)?.email
-        if (email != null && Backup.now(applicationContext, email)) Result.success() else Result.failure()
+        try { if (VaultSync.upload(applicationContext)) Result.success() else Result.retry() }
+        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) { Backup.status = "بیک اپ رکا: ${e.message}"; Result.retry() }
     }
 }
 
@@ -76,19 +77,24 @@ class VaultAddVM(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val ctx = getApplication<Application>()
             try {
+                var saved: VaultVideo? = null
                 withContext(Dispatchers.IO) {
                     val crypto = VaultCryptoStorage(ctx, localVaultStore(ctx))
-                    try { crypto.import(video.uri, VAULT_ROOT_ITEMS, encryptAndDelete) }
+                    try { saved = crypto.import(video.uri, VAULT_ROOT_ITEMS, encryptAndDelete) }
                     catch (e: DuplicateVideoException) { } // a verified copy is already in the vault
+                    Unit
                 }
                 if (!encryptAndDelete) { stop("والٹ میں کاپی ہو گئی؛ گیلری کی ویڈیو برقرار ہے۔"); return@launch }
                 msg = "بیک اپ مکمل ہونے کا انتظار…"
-                val request = OneTimeWorkRequestBuilder<BackupWorker>().build()
-                val work = WorkManager.getInstance(ctx)
-                work.enqueueUniqueWork("vault_backup", ExistingWorkPolicy.APPEND_OR_REPLACE, request)
-                val info = work.getWorkInfoByIdFlow(request.id).first { it?.state?.isFinished == true }
-                if (info?.state != WorkInfo.State.SUCCEEDED) {
-                    stop("ویڈیو انکرپٹ ہو کر والٹ میں محفوظ ہے، مگر بیک اپ ناکام رہا، اس لیے گیلری کاپی حذف نہیں کی گئی۔")
+                VaultSync.enqueue(ctx)
+                val metered = ctx.getSystemService(android.net.ConnectivityManager::class.java).isActiveNetworkMetered
+                val backedUp = !(VaultSync.wifiOnly(ctx) && metered) && kotlinx.coroutines.withTimeoutOrNull(600_000) {
+                    while (localVaultStore(ctx).videos.filter { saved == null || it.id == saved?.id }
+                            .any { VaultSync.state(ctx, it) != SyncState.Synced }) kotlinx.coroutines.delay(2000)
+                    true
+                } == true
+                if (!backedUp) {
+                    stop("ویڈیو والٹ میں محفوظ ہے۔ بیک اپ ابھی باقی ہے، اس لیے گیلری کاپی حذف نہیں کی گئی۔")
                     return@launch
                 }
                 removed = onRemoved

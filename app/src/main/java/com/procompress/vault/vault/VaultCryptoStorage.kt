@@ -57,16 +57,7 @@ object OriginalHashes {
 /** Per-file AES key (wrapped by a Keystore key), 1 MiB AES-GCM chunks so large videos never sit in memory. */
 class VaultCryptoStorage(private val context: Context, private val store: VaultFolderStore) {
 
-    private fun master(): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(ALIAS, null) as SecretKey?)?.let { return it }
-        return KeyGenerator.getInstance("AES", "AndroidKeyStore").apply {
-            init(KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256).build())
-        }.generateKey()
-    }
+    private fun master(): SecretKey = keystoreMaster()
 
     private fun chunkCipher(mode: Int, key: ByteArray, index: Long, last: Boolean) =
         Cipher.getInstance("AES/GCM/NoPadding").apply {
@@ -90,19 +81,16 @@ class VaultCryptoStorage(private val context: Context, private val store: VaultF
         var mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
         if (uri.scheme == "file") File(uri.path!!).let { name = it.name; expected = it.length(); if (it.extension == "mp4") mime = "video/mp4" }
         var video = VaultVideo(UUID.randomUUID().toString(), folderId, name, mime, 0)
-        if (mime.startsWith("video/") && !encrypt) {
-            val plain = store.plain(video)
-            val digest = MessageDigest.getInstance("SHA-256")
-            writeAtomic(plain, expected) { out ->
-                DigestInputStream(context.contentResolver.openInputStream(uri)!!, digest).use { it.copyTo(out, HASH_BUF) }
-            }
-            val sha = digest.hex()
+        if (mime.startsWith("video/")) {
+            val target = store.pcv(video)
+            val (sha, size) = context.contentResolver.openInputStream(uri)!!.use { Pcv.encrypt(context, it, target) }
             val original = if (uri.scheme == "file") OriginalHashes.get(context, name) else null
-            video = video.copy(size = plain.length(), origSha = original ?: sha, sha = sha)
+            video = video.copy(size = size, origSha = original ?: sha, sha = sha)
             try {
-                if (isDuplicate(sha, video.size)) throw DuplicateVideoException()
+                check(expected < 0 || size == expected) { "Incomplete copy" }
+                if (isDuplicate(sha, size)) throw DuplicateVideoException()
                 store.add(video)
-            } catch (e: Exception) { plain.delete(); throw e }
+            } catch (e: Exception) { target.delete(); throw e }
             if (original != null) OriginalHashes.remove(context, name)
             return video
         }
@@ -173,6 +161,7 @@ class VaultCryptoStorage(private val context: Context, private val store: VaultF
 
     private fun storedSha(v: VaultVideo): String {
         val f = store.file(v)
+        if (f == store.pcv(v)) return Pcv.sha(context, f).first
         if (f == store.plain(v)) return f.inputStream().use { sha256(it) }
         val d = MessageDigest.getInstance("SHA-256")
         decrypt(f, object : OutputStream() {
@@ -260,15 +249,22 @@ class VaultCryptoStorage(private val context: Context, private val store: VaultF
         } finally { temp.delete() }
     }
 
-    /** Private plain file for playback; a legacy encrypted video is migrated once. */
-    fun playable(v: VaultVideo): File {
-        val plain = store.plain(v)
-        if (!plain.exists()) {
-            val old = store.file(v)
-            writeAtomic(plain, v.size) { decrypt(old, it) }
-            old.delete()
+    /** Converts an old .video or .bin file to .pcv once. */
+    fun toPcv(v: VaultVideo): File = synchronized(Pcv) {
+        val cur = store.videos.find { it.id == v.id } ?: error("File missing")
+        val target = store.pcv(cur)
+        if (!target.exists()) {
+            val old = store.file(cur)
+            check(old.exists()) { "File missing" }
+            val tmp = if (old.extension == "bin") File(context.cacheDir, "mig_${cur.id}") else null
+            try {
+                tmp?.outputStream()?.use { decrypt(old, it) }
+                val (sha, size) = (tmp ?: old).inputStream().use { Pcv.encrypt(context, it, target) }
+                old.delete()
+                store.update(cur.copy(size = size, sha = sha, origSha = cur.origSha.ifEmpty { sha }))
+            } finally { tmp?.delete() }
         }
-        return plain
+        target
     }
 
     private fun writeTo(v: VaultVideo, out: OutputStream) {
@@ -292,6 +288,7 @@ class VaultCryptoStorage(private val context: Context, private val store: VaultF
     }
 
     fun restore(v: VaultVideo) {
+        require(!v.mime.startsWith("video/")) { "والٹ ویڈیوز ایکسپورٹ نہیں ہو سکتیں" }
         val resolver = context.contentResolver
         val kind = v.mime.substringBefore('/')
         val dirName = when (kind) {

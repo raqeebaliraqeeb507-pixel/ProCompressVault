@@ -44,13 +44,21 @@ class VaultFolderStore(context: Context, private val accountId: String, private 
     }
 
     fun plain(v: VaultVideo) = File(root, "${v.folderId}/${v.id}.video")
-    fun file(v: VaultVideo) = plain(v).takeIf { it.exists() } ?: File(root, "${v.folderId}/${v.id}.bin")
+    fun pcv(v: VaultVideo) = File(root, "${v.folderId}/${v.id}.pcv")
+    fun file(v: VaultVideo) = pcv(v).takeIf { it.exists() } ?: plain(v).takeIf { it.exists() }
+        ?: File(root, "${v.folderId}/${v.id}.bin")
 
-    @Synchronized fun createFolder(name: String, parentFolderId: String? = null) {
-        require(name.isNotBlank()) { "Folder name is empty" }
-        val parent = parentFolderId?.takeIf { p -> folders.any { it.id == p } }
-        folders = folders + VaultFolder(UUID.randomUUID().toString(), name.trim(), parent); save()
+    private fun cleanName(name: String, parent: String?, self: String?): String {
+        val n = name.trim()
+        require(n.isNotEmpty() && n.length <= 60) { "فولڈر کا نام 1 سے 60 حروف کا رکھیں" }
+        require(folders.none { it.id != self && it.parentFolderId == parent && it.name.equals(n, true) }) { "اس نام کا فولڈر پہلے سے موجود ہے" }
+        return n
     }
+    @Synchronized fun createFolder(name: String, parentFolderId: String? = null) {
+        val parent = parentFolderId?.takeIf { p -> folders.any { it.id == p } }
+        folders = folders + VaultFolder(UUID.randomUUID().toString(), cleanName(name, parent, null), parent); save()
+    }
+    @Synchronized fun putFolder(f: VaultFolder) { if (folders.none { it.id == f.id }) { folders = folders + f; save() } }
 
     /** Folders from the root down to [id]; empty for the root. */
     fun path(id: String?): List<VaultFolder> {
@@ -59,7 +67,11 @@ class VaultFolderStore(context: Context, private val accountId: String, private 
         while (f != null && f !in out) { val cur = f; out.add(0, cur); f = folders.find { it.id == cur.parentFolderId } }
         return out
     }
-    @Synchronized fun renameFolder(id: String, name: String) { folders = folders.map { if (it.id == id) it.copy(name = name) else it }; save() }
+    @Synchronized fun renameFolder(id: String, name: String) {
+        val old = folders.find { it.id == id } ?: return
+        val n = cleanName(name, old.parentFolderId, id)
+        folders = folders.map { if (it.id == id) it.copy(name = n) else it }; save()
+    }
     /** Child folders and items move up one level. Nothing inside is deleted. */
     @Synchronized fun deleteFolder(id: String) {
         val folder = folders.find { it.id == id } ?: return
