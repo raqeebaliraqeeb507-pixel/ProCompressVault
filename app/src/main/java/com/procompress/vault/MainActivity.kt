@@ -21,6 +21,15 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
+import android.app.Activity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.Dp
+import com.google.android.gms.auth.api.identity.Identity
+import kotlinx.coroutines.tasks.await
 
 object AppState {
     var unlocked by mutableStateOf(false)
@@ -57,7 +66,7 @@ fun Root(act: MainActivity) {
     var profile by remember { mutableStateOf(Auth.profile(act)) }
     var authMsg by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    var emailForm by remember { mutableStateOf(false) }
+    var autoAsked by rememberSaveable { mutableStateOf(false) }
 
     fun go(s: String) {
         screen = s
@@ -65,11 +74,18 @@ fun Root(act: MainActivity) {
         scope.launch { drawer.close() }
     }
 
-    val chooser = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) { r ->
+    fun accept(p: Profile) {
+        if (p.email != profile?.email) {
+            Backup.prefs(act).edit().remove("setup_" + Backup.hash(p.email)).apply()
+            Backup.status = ""
+            AppState.unlocked = false
+        }
+        profile = p; authMsg = null
+    }
+
+    val chooser = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         val email = r.data?.getStringExtra(android.accounts.AccountManager.KEY_ACCOUNT_NAME)
-        if (email != null) { profile = Auth.saveDeviceAccount(act, email); authMsg = null }
-        else authMsg = "اکاؤنٹ منتخب نہیں کیا گیا۔"
+        if (email != null) accept(Auth.saveDeviceAccount(act, email)) else authMsg = "اکاؤنٹ منتخب نہیں کیا گیا۔"
     }
 
     fun openAccountList() {
@@ -79,141 +95,137 @@ fun Root(act: MainActivity) {
         } catch (e: Exception) { authMsg = "اکاؤنٹ کی فہرست نہیں کھل سکی۔" }
     }
 
-    if (emailForm) EmailDialog(act, onDone = { profile = it; authMsg = null; emailForm = false }, onClose = { emailForm = false })
-
     val signIn: () -> Unit = {
-        if (!Auth.online(act)) authMsg = "انٹرنیٹ دستیاب نہیں۔ کنکشن آن کر کے دوبارہ کوشش کریں۔"
+        if (!Auth.online(act)) authMsg = "انٹرنیٹ دستیاب نہیں۔"
         else if (!Auth.googleConfigured(act)) openAccountList()
         else scope.launch {
             busy = true
             Auth.signIn(act)
-                .onSuccess { profile = it; authMsg = null }
-                .onFailure { authMsg = it.message; openAccountList() }
+                .onSuccess { accept(it) }
+                .onFailure { authMsg = it.message; if (it.message != "گوگل سائن ان منسوخ ہو گیا۔") openAccountList() }
             busy = false
         }
     }
 
-    // Mandatory sign-in: nothing else is composed until there is a saved account.
     val account = profile
     if (account == null) {
-        Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.Center) {
-            AccountHeader(null, busy, authMsg, !Auth.online(act), onIn = signIn, onOut = {}, onEmail = {})
+        LaunchedEffect(Unit) { if (!autoAsked) { autoAsked = true; signIn() } }
+        Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp),
+            verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("ProCompress Vault", style = MaterialTheme.typography.titleLarge)
+            Button(onClick = signIn, enabled = !busy) { Text("Gmail اکاؤنٹ منتخب کریں") }
+            authMsg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
         return
     }
-    val setupKey = "setup_" + Backup.hash(account.email)
-    var setupDone by remember { mutableStateOf(Backup.prefs(act).getBoolean(setupKey, false)) }
-    if (!setupDone) {
-        RestoreGate(account.email) { Backup.prefs(act).edit().putBoolean(setupKey, true).apply(); setupDone = true }
+
+    val hash = Backup.hash(account.email)
+    var granted by remember(hash) {
+        mutableStateOf(Backup.prefs(act).getBoolean("drive_$hash", false) ||
+            (!Auth.online(act) && Backup.prefs(act).getBoolean("setup_$hash", false)))
+    }
+    if (!granted) {
+        DriveGate(act, account, busy, authMsg, onOther = signIn) {
+            Backup.prefs(act).edit().putBoolean("drive_$hash", true).apply(); granted = true
+        }
         return
+    }
+    LaunchedEffect(account.email) {
+        if (!Backup.prefs(act).getBoolean("setup_$hash", false) && Backup.restoreAll(act, account.email))
+            Backup.prefs(act).edit().putBoolean("setup_$hash", true).apply()
+        Backup.sync(act, account.email)
     }
 
     ModalNavigationDrawer(
         drawerState = drawer,
         drawerContent = {
             ModalDrawerSheet {
-                AccountHeader(profile, busy, authMsg, !Auth.online(act),
-                    onIn = signIn,
-                    onOut = { scope.launch { Auth.signOut(act); profile = null; authMsg = null } },
-                    onEmail = { authMsg = null; emailForm = true })
-                HorizontalDivider()
                 NavigationDrawerItem(label = { Text("🎬  Compress") }, selected = screen == "compress", onClick = { go("compress") })
                 NavigationDrawerItem(label = { Text("🔒  Locked Vault") }, selected = screen == "vault", onClick = { go("vault") })
-                NavigationDrawerItem(label = { Text("☁  Cloud") }, selected = screen == "cloud", onClick = { go("cloud") })
             }
         }
     ) {
         Scaffold(topBar = {
             TopAppBar(
-                title = { Text(when (screen) { "vault" -> "Locked Vault"; "cloud" -> "Cloud"; else -> "ProCompress Vault" }) },
-                navigationIcon = { IconButton(onClick = { scope.launch { drawer.open() } }) { Icon(Icons.Default.Menu, "Menu") } }
+                title = { Text(if (screen == "vault") "Locked Vault" else "ProCompress Vault") },
+                navigationIcon = { IconButton(onClick = { scope.launch { drawer.open() } }) { Icon(Icons.Default.Menu, "Menu") } },
+                actions = {
+                    ProfileMenu(account, busy, authMsg, onSwitch = signIn, onOut = {
+                        scope.launch {
+                            autoAsked = true
+                            Auth.signOut(act)
+                            AppState.unlocked = false; Backup.status = ""; authMsg = null; profile = null
+                        }
+                    })
+                }
             )
         }) { pad ->
             Box(Modifier.padding(pad).fillMaxSize()) {
-                when (screen) {
-                    "vault" -> VaultScreen(act)
-                    "cloud" -> CloudHub(account)
-                    else -> CompressScreen(vm, act)
-                }
+                if (screen == "vault") VaultScreen(act) else CompressScreen(vm, act)
             }
         }
     }
 }
 
 @Composable
-fun AccountHeader(p: Profile?, busy: Boolean, msg: String?, offline: Boolean, onIn: () -> Unit, onOut: () -> Unit, onEmail: () -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (p != null) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (p.avatar != null) {
-                    AsyncImage(model = p.avatar, contentDescription = null, modifier = Modifier.size(56.dp).clip(CircleShape))
-                } else {
-                    Box(Modifier.size(56.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary), contentAlignment = Alignment.Center) {
-                        Text(p.name.take(1).uppercase(), color = MaterialTheme.colorScheme.onPrimary)
-                    }
-                }
-                Column {
-                    Text(p.name, fontWeight = FontWeight.Bold, maxLines = 1)
-                    Text(p.email, style = MaterialTheme.typography.bodySmall, maxLines = 1)
-                }
-            }
-            p.idToken?.let { token ->
-                Text("ID token", style = MaterialTheme.typography.labelMedium)
-                androidx.compose.foundation.text.selection.SelectionContainer {
-                    Text(token, style = MaterialTheme.typography.bodySmall, maxLines = 3,
-                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                }
-            }
-        } else {
-            Text("ProCompress Vault", style = MaterialTheme.typography.titleLarge)
-            Button(onClick = onIn, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                Text(if (busy) "Signing in…" else "Sign up with Gmail")
-            }
-        }
-        if (offline) Text("Offline — Google sign-in and cloud paused", style = MaterialTheme.typography.bodySmall)
-        msg?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-    }
-}
-
-@Composable
-fun EmailDialog(act: MainActivity, onDone: (Profile) -> Unit, onClose: () -> Unit) {
+fun DriveGate(act: MainActivity, p: Profile, switching: Boolean, authMsg: String?, onOther: () -> Unit, onGranted: () -> Unit) {
     val scope = rememberCoroutineScope()
-    val cloud = Cloud.configured(act)
-    var email by remember { mutableStateOf("") }
-    var pass by remember { mutableStateOf("") }
-    var create by remember { mutableStateOf(true) }
-    var local by remember { mutableStateOf(!cloud) }
-    var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    AlertDialog(
-        onDismissRequest = { if (!busy) onClose() },
-        title = { Text(if (create) "Create account" else "Sign in") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(email, { email = it }, label = { Text("Email") }, singleLine = true)
-                OutlinedTextField(pass, { pass = it }, label = { Text("Password (6+ characters)") }, singleLine = true,
-                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
-                if (cloud) Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(local, { local = it }); Text("Offline account on this phone")
-                }
-                if (local) Text("Stored only on this phone. No cloud backup. Don't reuse your Gmail password.",
-                    style = MaterialTheme.typography.bodySmall)
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                TextButton(onClick = { create = !create; error = null }, enabled = !busy) {
-                    Text(if (create) "I already have an account" else "Create a new account")
-                }
+    var error by remember(p.email) { mutableStateOf<String?>(null) }
+    val consent = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
+        busy = false
+        val ok = r.resultCode == Activity.RESULT_OK && runCatching {
+            Identity.getAuthorizationClient(act).getAuthorizationResultFromIntent(r.data!!).accessToken != null
+        }.getOrDefault(false)
+        if (ok) onGranted() else error = "Drive کی اجازت نہیں ملی۔"
+    }
+    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp),
+        verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+        Avatar(p, 72.dp)
+        Text(p.name, fontWeight = FontWeight.Bold)
+        Text(p.email)
+        Button(enabled = !busy && !switching, onClick = {
+            busy = true; error = null
+            scope.launch {
+                try {
+                    val res = Identity.getAuthorizationClient(act).authorize(Backup.request(p.email)).await()
+                    val intent = res.pendingIntent
+                    if (res.hasResolution() && intent != null) consent.launch(IntentSenderRequest.Builder(intent.intentSender).build())
+                    else { busy = false; onGranted() }
+                } catch (e: Exception) { busy = false; error = "Drive سیٹ اپ ناکام: ${e.message}" }
             }
-        },
-        confirmButton = {
-            TextButton(enabled = !busy, onClick = {
-                busy = true; error = null
-                scope.launch {
-                    Auth.emailAuth(act, email, pass, create, local)
-                        .onSuccess(onDone)
-                        .onFailure { error = it.message }
-                    busy = false
-                }
-            }) { Text(if (busy) "Please wait…" else if (create) "Sign up" else "Sign in") }
-        },
-        dismissButton = { TextButton(onClick = onClose, enabled = !busy) { Text("Cancel") } })
+        }) { Text("Continue") }
+        TextButton(onClick = onOther, enabled = !busy && !switching) { Text("دوسرا اکاؤنٹ") }
+        (error ?: authMsg)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+    }
+}
+
+@Composable
+fun Avatar(p: Profile, size: Dp) {
+    val colors = listOf(Color(0xFF1565C0), Color(0xFF2E7D32), Color(0xFF6A1B9A), Color(0xFFC62828), Color(0xFFAD5700))
+    Box(Modifier.size(size).clip(CircleShape).background(colors[Math.floorMod(p.email.hashCode(), colors.size)]),
+        contentAlignment = Alignment.Center) {
+        Text(p.name.ifBlank { p.email }.trim().take(1).uppercase(), color = Color.White, fontWeight = FontWeight.Bold)
+        p.avatar?.let {
+            AsyncImage(model = it, contentDescription = "Profile", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        }
+    }
+}
+
+@Composable
+fun ProfileMenu(p: Profile, busy: Boolean, msg: String?, onSwitch: () -> Unit, onOut: () -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { open = true }) { Avatar(p, 32.dp) }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                Text(p.name, fontWeight = FontWeight.Bold)
+                Text(p.email, style = MaterialTheme.typography.bodySmall)
+                msg?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            }
+            HorizontalDivider()
+            DropdownMenuItem(text = { Text("Switch Account") }, enabled = !busy, onClick = { open = false; onSwitch() })
+            DropdownMenuItem(text = { Text("Sign Out") }, enabled = !busy, onClick = { open = false; onOut() })
+        }
+    }
 }

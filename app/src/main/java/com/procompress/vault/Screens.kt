@@ -466,6 +466,7 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
     BackHandler(current != null) { vm.openFolder(path.lastOrNull()?.parentFolderId) }
     LaunchedEffect(Unit) { vm.refresh(); vm.encryptPlain() }
     LaunchedEffect(vm.items) { Auth.profile(act)?.let { Backup.sync(act, it.email) } }
+    LaunchedEffect(Backup.restoring) { if (!Backup.restoring) vm.refresh() }
     fun closePlayer() { playing?.let { if (it.parentFile?.name == "vault_preview") it.delete() }; playing = null }
     fun playAt(i: Int) {
         val v = playlist.getOrNull(i) ?: return
@@ -503,6 +504,7 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
             }
             if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             vm.msg?.takeIf { it.isNotEmpty() }?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
+            if (Backup.status.isNotEmpty()) Text("☁ ${Backup.status}", style = MaterialTheme.typography.bodySmall)
             if (total == 0) {
                 Text(if (current == null) "Vault is empty." else "This folder is empty.")
                 Button(onClick = { sheet = true }, enabled = !vm.busy) { Text("+ Add to Vault") }
@@ -633,94 +635,6 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
                     Button(onClick = { closePlayer() }, modifier = Modifier.fillMaxWidth().padding(12.dp)) { Text("Close") }
                 }
             }
-        }
-    }
-}
-
-// ---------------- Cloud ----------------
-@Composable
-fun CloudScreen(profile: Profile?) {
-    val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    if (profile == null) {
-        Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-            Text("Open the side menu and sign in to use Cloud backup.")
-        }
-        return
-    }
-    var rev by remember { mutableIntStateOf(0) }
-    var cloud by remember { mutableStateOf<List<CloudFile>>(emptyList()) }
-    var status by remember { mutableStateOf<String?>(null) }
-    var upName by remember { mutableStateOf<String?>(null) }
-    var upPct by remember { mutableIntStateOf(0) }
-
-    val uid = Auth.accountUid(ctx, profile.email)
-    val online = Cloud.userId(ctx, profile.email) != null
-
-    fun refresh() {
-        scope.launch {
-            if (!online) {
-                cloud = withContext(Dispatchers.IO) { LocalLibrary.files(ctx, uid).map { CloudFile(it.name, it.length()) } }
-                status = null
-                return@launch
-            }
-            if (!Auth.online(ctx)) { status = "Offline — cloud unavailable. Local files are safe."; return@launch }
-            try { cloud = Cloud.list(ctx); status = null } catch (e: Exception) { status = e.message ?: "Could not load cloud library" }
-        }
-    }
-    LaunchedEffect(profile) { refresh() }
-    val local = remember(rev) {
-        (Vault.compressedDir(ctx).listFiles().orEmpty().toList() + Vault.plainFiles(ctx) + LocalLibrary.files(ctx, uid))
-            .filter { it.isFile }.distinctBy { it.name }.sortedByDescending { it.lastModified() }
-    }
-    val cloudNames = cloud.map { it.name }.toSet()
-
-    LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("On this phone", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                TextButton(onClick = { refresh() }) { Text("Refresh") }
-            }
-            status?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            if (!online) Text(
-                if (!Cloud.configured(ctx)) "صرف اسی فون میں محفوظ (بیک اپ نہیں)۔ آن لائن سنک Firebase کلیدیں لگانے پر چلے گا۔"
-                else "صرف اسی فون میں محفوظ (بیک اپ نہیں)۔ آن لائن اپ لوڈ کے لیے Google یا Email سے دوبارہ سائن اِن کریں۔",
-                style = MaterialTheme.typography.bodySmall)
-        }
-        if (local.isEmpty()) item { Text("No compressed videos yet.") }
-        items(local, key = { it.absolutePath }) { f ->
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(f.name, fontWeight = FontWeight.Bold, maxLines = 1)
-                    Text(fmt(f.length()), style = MaterialTheme.typography.bodySmall)
-                    if (upName == f.name) {
-                        LinearProgressIndicator(progress = { upPct / 100f }, modifier = Modifier.fillMaxWidth())
-                        Text("Uploading $upPct%")
-                    } else if (f.name in cloudNames) {
-                        if (online) {
-                            Text("☁ Backed up")
-                            OutlinedButton(onClick = { f.delete(); rev++ }) { Text("Remove Local Copy") }
-                        } else Text("📱 Saved on this phone (not online)")
-                    } else {
-                        Button(enabled = upName == null, onClick = {
-                            scope.launch {
-                                upName = f.name; upPct = 0
-                                try {
-                                    if (online) Cloud.upload(ctx, f) { upPct = it }
-                                    else withContext(Dispatchers.IO) { LocalLibrary.add(ctx, uid, f) }
-                                    status = null; rev++; refresh()
-                                }
-                                catch (e: Exception) { status = "Upload failed: ${e.message}" }
-                                upName = null
-                            }
-                        }) { Text("Upload to Cloud") }
-                    }
-                }
-            }
-        }
-        item { Spacer(Modifier.height(8.dp)); Text(if (online) "Cloud library (${cloud.size})" else "Cloud library — on this phone (${cloud.size})", style = MaterialTheme.typography.titleMedium) }
-        items(cloud, key = { "c_" + it.name }) { c ->
-            ListItem(headlineContent = { Text(c.name, maxLines = 1) }, supportingContent = { Text(fmt(c.size)) })
         }
     }
 }
