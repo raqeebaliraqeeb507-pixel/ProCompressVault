@@ -156,6 +156,10 @@ fun CompressScreen(vm: CompressVM, act: MainActivity) {
     val ctx = LocalContext.current
     var msg by remember { mutableStateOf<String?>(null) }
     var preview by remember { mutableIntStateOf(0) }
+    var vaultUri by remember { mutableStateOf<Uri?>(null) }
+    val storage = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        if (it) vm.compress() else msg = "گیلری میں محفوظ کرنے کے لیے اسٹوریج کی اجازت ضروری ہے۔"
+    }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { l ->
         if (l.isNotEmpty()) { msg = null; preview = 0; vm.pick(l) }
@@ -192,11 +196,15 @@ fun CompressScreen(vm: CompressVM, act: MainActivity) {
                     if (queue.size > 5) Text("+ ${queue.size - 5} more", style = MaterialTheme.typography.bodySmall)
                     Text("Original total: ${fmt(queue.sumOf { it.sizeBytes })}")
                     Text("Final total: ~${fmt(queue.sumOf { Compressor.plan(it).targetBytes })}", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-                    Text("Up to 1080p · HEVC/H.264 · AAC", style = MaterialTheme.typography.bodySmall)
+                    Text("Original resolution · HEVC/H.264 · AAC", style = MaterialTheme.typography.bodySmall)
                 }
             }
             if (!vm.running) {
-                Button(onClick = { vm.compress() }, modifier = Modifier.fillMaxWidth()) { Text("Compress Now") }
+                Button(onClick = {
+                    if (Build.VERSION.SDK_INT < 29 && ctx.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                        storage.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    else vm.compress()
+                }, modifier = Modifier.fillMaxWidth()) { Text("Compress Now") }
             } else {
                 val overall = ((vm.current + vm.progress / 100f) / queue.size).coerceIn(0f, 1f)
                 LinearProgressIndicator(progress = { overall }, modifier = Modifier.fillMaxWidth())
@@ -226,10 +234,10 @@ fun CompressScreen(vm: CompressVM, act: MainActivity) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(d.info.name, fontWeight = FontWeight.Bold, maxLines = 1)
                             Text("${fmt(d.info.sizeBytes)} → ${fmt(d.file.length())}", style = MaterialTheme.typography.bodySmall)
-                            Text(if (d.gallery != null) "✓ Saved to Gallery › Compressor App" else "Kept in app (gallery save needs Android 10+)", style = MaterialTheme.typography.bodySmall)
+                            Text(if (d.gallery != null) "✓ Movies/$GALLERY_FOLDER" else "گیلری میں محفوظ نہ ہو سکی؛ کاپی ایپ میں موجود ہے", style = MaterialTheme.typography.bodySmall)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(onClick = { preview = i }) { Text("Preview") }
-                                Button(enabled = !vm.securing, onClick = { msg = null; vm.saveAndDelete(listOf(d), true) }) { Text("🔒 Move to Vault") }
+                                Button(enabled = !vm.securing && d.gallery != null, onClick = { msg = null; vaultUri = d.gallery }) { Text("🔒 Move to Vault") }
                             }
                         }
                     }
@@ -242,6 +250,7 @@ fun CompressScreen(vm: CompressVM, act: MainActivity) {
         }
         if (vm.securing) LinearProgressIndicator(Modifier.fillMaxWidth())
         (vm.note ?: msg)?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
+        CompressedSection(vm, vaultUri) { vaultUri = it }
     }
 }
 

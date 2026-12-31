@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.IntentSender
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.biometric.BiometricManager
@@ -50,20 +51,28 @@ object Vault {
     }
 
     fun saveToGallery(c: Context, f: File, origBytes: Long = 0): Uri? {
-        if (Build.VERSION.SDK_INT < 29) return null
+        val cr = c.contentResolver
+        var u: Uri? = null
         return try {
             val v = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, f.name)
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/Compressor App")
-                put(MediaStore.Video.Media.IS_PENDING, 1)
+                if (Build.VERSION.SDK_INT >= 29) {
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/$GALLERY_FOLDER")
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                } else {
+                    val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), GALLERY_FOLDER).apply { mkdirs() }
+                    put(MediaStore.Video.Media.DATA, File(dir, f.name).absolutePath)
+                }
             }
-            val u = c.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v) ?: return null
-            c.contentResolver.openOutputStream(u)!!.use { o -> f.inputStream().use { it.copyTo(o) } }
-            c.contentResolver.update(u, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
-            Tracker.add(c, f.name, u.toString(), f.absolutePath, origBytes, f.length())
-            u
-        } catch (e: Exception) { null }
+            val item = cr.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v) ?: return null
+            u = item
+            cr.openOutputStream(item)!!.use { o -> f.inputStream().use { it.copyTo(o) } }
+            if (Build.VERSION.SDK_INT >= 29)
+                cr.update(item, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
+            Tracker.add(c, f.name, item.toString(), f.absolutePath, origBytes, f.length())
+            item
+        } catch (e: Exception) { u?.let { runCatching { cr.delete(it, null, null) } }; null }
     }
 
     fun deleteOriginal(c: Context, uri: Uri, launch: (IntentSender) -> Unit, done: (Boolean) -> Unit) {

@@ -81,7 +81,7 @@ class VaultCryptoStorage(private val context: Context, private val store: VaultF
     }
 
     /** Returns only after the encrypted copy decrypts to the same byte count and SHA-256 as the source. */
-    fun import(uri: Uri, folderId: String): VaultVideo {
+    fun import(uri: Uri, folderId: String, encrypt: Boolean = false): VaultVideo {
         var name = "file"
         var expected = -1L
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use {
@@ -90,7 +90,7 @@ class VaultCryptoStorage(private val context: Context, private val store: VaultF
         var mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
         if (uri.scheme == "file") File(uri.path!!).let { name = it.name; expected = it.length(); if (it.extension == "mp4") mime = "video/mp4" }
         var video = VaultVideo(UUID.randomUUID().toString(), folderId, name, mime, 0)
-        if (mime.startsWith("video/")) {
+        if (mime.startsWith("video/") && !encrypt) {
             val plain = store.plain(video)
             val digest = MessageDigest.getInstance("SHA-256")
             writeAtomic(plain, expected) { out ->
@@ -138,10 +138,22 @@ class VaultCryptoStorage(private val context: Context, private val store: VaultF
                 override fun write(b: Int) { write(byteArrayOf(b.toByte()), 0, 1) }
                 override fun write(b: ByteArray, off: Int, len: Int) { digest.update(b, off, len); verified += len }
             })
-            check(verified == total && digest.digest().contentEquals(sha.digest())) { "Verification failed" }
+            val expectedSha = sha.digest()
+            check(verified == total && digest.digest().contentEquals(expectedSha)) { "Verification failed" }
+            val hex = expectedSha.joinToString("") { "%02x".format(it) }
+            var plainCopies = emptyList<VaultVideo>()
+            var original: String? = null
+            if (mime.startsWith("video/")) {
+                val same = store.videos.filter { (it.sha == hex || it.origSha == hex) && store.file(it).exists() }
+                if (same.any { !store.plain(it).exists() }) throw DuplicateVideoException() // already encrypted
+                plainCopies = same
+                original = OriginalHashes.get(context, name)
+            }
             check(temp.renameTo(target)) { "Save failed" }
-            video = video.copy(size = total)
+            video = video.copy(size = total, sha = hex, origSha = original ?: hex)
             store.add(video)
+            plainCopies.forEach { store.remove(it) } // replace an earlier unencrypted copy
+            if (original != null) OriginalHashes.remove(context, name)
             return video
         } catch (e: Exception) {
             temp.delete(); target.delete()

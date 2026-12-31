@@ -14,15 +14,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
-import androidx.media3.common.audio.AudioProcessor
-import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
-import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
@@ -32,15 +28,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import kotlin.math.min
-import kotlin.math.roundToInt
 
 data class VideoInfo(val uri: Uri, val name: String, val sizeBytes: Long, val durationMs: Long, val width: Int, val height: Int)
 data class Plan(val targetBytes: Long, val videoBitrate: Int, val outHeight: Int?)
 
 object Compressor {
-    private const val RATIO = 0.20          // 1 GB -> ~205 MB
-    private const val AUDIO_BPS = 160_000L
+    private const val RATIO = 0.12          // 1 GB -> ~125 MB
+    private const val AUDIO_BPS = 192_000L
 
     fun probe(ctx: Context, uri: Uri): VideoInfo? {
         return try {
@@ -73,9 +67,7 @@ object Compressor {
         val target = (i.sizeBytes * RATIO).toLong()
         val secs = (i.durationMs / 1000.0).coerceAtLeast(1.0)
         val vb = ((target * 8 / secs) - AUDIO_BPS).toLong().coerceIn(400_000L, 80_000_000L).toInt()
-        val short = min(i.width, i.height)
-        val outH = if (short > 1080) ((i.height * (1080.0 / short)) / 2).roundToInt() * 2 else null
-        return Plan(target, vb, outH)
+        return Plan(target, vb, null) // null = source resolution
     }
 
     fun hevcSupported(): Boolean = try {
@@ -99,11 +91,8 @@ object Compressor {
                 override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) = onDone(exportException)
             })
             .build()
-        val h = (plan.outHeight ?: info.height) and 1.inv()
-        val fx: List<Effect> = if (h > 0) listOf(Presentation.createForHeight(h)) else emptyList()
-        val item = EditedMediaItem.Builder(MediaItem.fromUri(info.uri))
-            .setEffects(Effects(emptyList<AudioProcessor>(), fx))
-            .build()
+        // No effects and no clipping: full frame and duration; AAC audio is copied untouched.
+        val item = EditedMediaItem.Builder(MediaItem.fromUri(info.uri)).build()
         t.start(item, out.absolutePath)
         return t
     }
@@ -168,15 +157,27 @@ class CompressVM(app: Application) : AndroidViewModel(app) {
         try {
             transformer = Compressor.start(getApplication(), info, plan, out, hevc) { e ->
                 h.removeCallbacks(poller)
-                if (e == null) finish(info, out, i) else fail(e)
+                if (e == null) finish(info, out, i, hevc) else fail(e)
             }
             h.removeCallbacks(poller); h.post(poller)
         } catch (e: Exception) { fail(e) }
     }
 
-    private fun finish(info: VideoInfo, out: File, i: Int) {
+    private fun finish(info: VideoInfo, out: File, i: Int, hevc: Boolean) {
         progress = 100
         viewModelScope.launch {
+            val o = withContext(Dispatchers.IO) { Compressor.probe(getApplication(), Uri.fromFile(out)) }
+            if (!running) return@launch
+            // Encoder fallback can shrink the frame silently; never accept such an output.
+            val intact = o != null &&
+                maxOf(o.width, o.height) >= maxOf(info.width, info.height) - 16 &&
+                minOf(o.width, o.height) >= minOf(info.width, info.height) - 16 &&
+                kotlin.math.abs(o.durationMs - info.durationMs) <= 1500
+            if (!intact) {
+                if (hevc) run(info, Compressor.plan(info), out, false, i)
+                else { out.delete(); error = "Skipped ${info.name}: یہ فون اصل ریزولوشن/دورانیہ برقرار نہیں رکھ سکا۔"; next(i + 1) }
+                return@launch
+            }
             val u = withContext(Dispatchers.IO) {
                 com.procompress.vault.vault.OriginalHashes.record(getApplication(), out.name, info.uri)
                 Vault.saveToGallery(getApplication(), out, info.sizeBytes)

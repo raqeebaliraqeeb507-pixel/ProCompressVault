@@ -198,11 +198,23 @@ object Backup {
         val have = t.sizes()
         val index = manifest(t, have)
         for (v in store.videos.filter { it.mime.startsWith("video/") }) {
-            val f = store.plain(v)
+            val f = store.file(v)
             if (!f.exists()) continue
+            val encrypted = !store.plain(v).exists()
+            val size = if (encrypted) v.size else f.length()
             val key = v.sha.ifEmpty { v.id }
-            if (have[key] != f.length()) t.put(key, f.length()) { f.inputStream() }
-            index.put(key, JSONObject().put("name", v.name).put("size", f.length()).put("sha", v.sha)
+            if (have[key] != size) {
+                if (!encrypted) t.put(key, size) { f.inputStream() }
+                else {
+                    // The Keystore key never leaves this phone, so the backup holds decrypted bytes.
+                    val tmp = File(c.cacheDir, "bk_${v.id}")
+                    try {
+                        tmp.outputStream().use { VaultCryptoStorage(c, store).decrypt(f, it) }
+                        t.put(key, size) { tmp.inputStream() }
+                    } finally { tmp.delete() }
+                }
+            }
+            index.put(key, JSONObject().put("name", v.name).put("size", size).put("sha", v.sha).put("encrypted", encrypted)
                 .put("folder", store.folders.firstOrNull { it.id == v.folderId }?.name ?: ""))
         }
         val bytes = index.toString().toByteArray()
@@ -231,7 +243,15 @@ object Backup {
         }
     }
 
-    class Item(val key: String, val name: String, val folder: String, val size: Long, val sha: String, val open: () -> InputStream)
+    /** Runs one backup and waits for it; true when at least one destination succeeded. */
+    suspend fun now(c: Context, email: String): Boolean = lock.withLock {
+        if (!isActive(c, email)) return@withLock false
+        targets(c, email, silentToken(c, email))
+            .map { (_, make) -> runCatching { push(c, make()) }.isSuccess }
+            .any { it }
+    }
+
+    class Item(val key: String, val name: String, val folder: String, val size: Long, val sha: String, val encrypted: Boolean, val open: () -> InputStream)
 
     var restoring by mutableStateOf(false)
     private val restoreLock = Mutex()
@@ -261,7 +281,7 @@ object Backup {
                 val t = make(); val have = t.sizes(); val index = manifest(t, have)
                 index.keys().asSequence().filter { it in have }.map { k ->
                     val o = index.getJSONObject(k)
-                    Item(k, o.getString("name"), o.optString("folder"), o.getLong("size"), o.optString("sha")) { t.read(k) }
+                    Item(k, o.getString("name"), o.optString("folder"), o.getLong("size"), o.optString("sha"), o.optBoolean("encrypted")) { t.read(k) }
                 }.toList()
             }.getOrElse { listFailed = true; status = "$label: ${it.message}"; emptyList() }
         }
@@ -275,7 +295,7 @@ object Backup {
             val store = localVaultStore(c)
             if (item.folder.isNotEmpty() && store.folders.none { it.name == item.folder }) store.createFolder(item.folder)
             val folder = store.folders.firstOrNull { it.name == item.folder }?.id ?: VAULT_ROOT_ITEMS
-            val v = VaultCryptoStorage(c, store).import(Uri.fromFile(tmp), folder)
+            val v = VaultCryptoStorage(c, store).import(Uri.fromFile(tmp), folder, item.encrypted)
             if (item.sha.isNotEmpty() && v.sha != item.sha) { store.remove(v); error("ہیش میل نہیں کھاتا") }
             "والٹ میں بحال ہو گئی: ${item.name}"
         } catch (e: DuplicateVideoException) { "یہ ویڈیو پہلے سے والٹ میں ہے۔" }
