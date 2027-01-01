@@ -64,6 +64,7 @@ if (gsFile.exists()) {
 }
 
 dependencies {
+    implementation("io.github.jamaismagic.ffmpeg:ffmpeg-kit-main-full-gpl-16kb:6.1.4")
     implementation("com.startapp:inapp-sdk:5.1.0")
     implementation(platform("androidx.compose:compose-bom:2024.06.00"))
     implementation("androidx.compose.ui:ui")
