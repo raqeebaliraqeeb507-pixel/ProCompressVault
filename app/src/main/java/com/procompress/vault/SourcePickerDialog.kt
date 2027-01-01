@@ -2,6 +2,7 @@ package com.procompress.vault
 
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
@@ -20,24 +21,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
 class VideoSourceState(
-    private val launchGallery: () -> Unit,
-    private val launchFiles: () -> Unit,
     val openDialog: () -> Unit,
 ) {
-    fun launch(input: String) {
-        openDialog()
-    }
-    fun launch(input: Array<String>) {
-        openDialog()
-    }
-    internal fun pickGallery() {
-        AppState.picking = true
-        launchGallery()
-    }
-    internal fun pickFiles() {
-        AppState.picking = true
-        launchFiles()
-    }
+    fun launch(input: String) = openDialog()
+    fun launch(input: Array<String>) = openDialog()
 }
 
 @Composable
@@ -47,7 +34,7 @@ fun rememberVideoSourceLauncher(
     var show by remember { mutableStateOf(false) }
 
     val galleryLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetMultipleContents()
+        contract = ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris ->
         AppState.picking = false
         onResult(uris)
@@ -74,7 +61,9 @@ fun rememberVideoSourceLauncher(
                         onClick = {
                             show = false
                             AppState.picking = true
-                            galleryLauncher.launch("video/*")
+                            galleryLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                            )
                         },
                     ) {
                         Text("Gallery")
@@ -98,11 +87,7 @@ fun rememberVideoSourceLauncher(
         )
     }
 
-    return remember(galleryLauncher, fileLauncher) {
-        VideoSourceState(
-            launchGallery = { galleryLauncher.launch("video/*") },
-            launchFiles = { fileLauncher.launch(arrayOf("video/*")) },
-            openDialog = { show = true },
-        )
+    return remember {
+        VideoSourceState(openDialog = { show = true })
     }
 }

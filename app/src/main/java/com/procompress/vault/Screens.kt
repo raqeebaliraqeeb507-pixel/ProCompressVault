@@ -163,7 +163,7 @@ fun CompressScreen(vm: CompressVM, act: MainActivity) {
         if (it) vm.compress() else msg = "گیلری میں محفوظ کرنے کے لیے اسٹوریج کی اجازت ضروری ہے۔"
     }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { l ->
+    val picker = rememberVideoSourceLauncher { l ->
         AppState.picking = false
         if (l.isNotEmpty()) { msg = null; preview = 0; vm.pick(l) }
     }
@@ -294,7 +294,7 @@ fun VaultScreen(act: FragmentActivity) {
     val ctx = LocalContext.current
     // Registered above the lock gate so a result still arrives if the vault re-locks.
     val vm: VaultVM = viewModel()
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
+    val picker = rememberVideoSourceLauncher {
         AppState.picking = false; vm.add(it)
     }
     val deleter = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
