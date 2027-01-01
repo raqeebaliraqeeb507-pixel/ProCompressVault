@@ -66,10 +66,19 @@ object Compressor {
     }
 
     fun plan(i: VideoInfo): Plan {
-        val target = (i.sizeBytes * RATIO).toLong()
+        val target = (i.sizeBytes * RATIO).toLong().coerceAtLeast(256_000L)
         val secs = (i.durationMs / 1000.0).coerceAtLeast(1.0)
-        val vb = ((target * 8 / secs) - AUDIO_BPS).toLong().coerceIn(400_000L, 80_000_000L).toInt()
-        return Plan(target, vb, null) // null = source resolution
+        val srcTotalBps = ((i.sizeBytes * 8.0) / secs).toLong()
+        val maxAllowedVideoBps = ((srcTotalBps * 0.25).toLong() - AUDIO_BPS).coerceAtLeast(350_000L)
+        val desiredVideoBps = ((target * 8.0) / secs).toLong() - AUDIO_BPS
+        val vb = minOf(desiredVideoBps, maxAllowedVideoBps).coerceIn(350_000L, 4_500_000L).toInt()
+        val outH = when {
+            i.height > 1080 -> 1080
+            i.height > 720 && vb < 1_800_000 -> 720
+            i.height > 0 -> (i.height and 1.inv()).coerceAtLeast(2)
+            else -> 720
+        }
+        return Plan(target, vb, outH)
     }
 
     fun hevcSupported(): Boolean = try {
@@ -80,8 +89,18 @@ object Compressor {
 
     fun start(ctx: Context, info: VideoInfo, plan: Plan, out: File, hevc: Boolean, onDone: (Exception?) -> Unit): Transformer {
         out.delete()
+        val bitrateMode = if (hevc) {
+            android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+        } else {
+            android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+        }
         val enc = DefaultEncoderFactory.Builder(ctx)
-            .setRequestedVideoEncoderSettings(VideoEncoderSettings.Builder().setBitrate(plan.videoBitrate).setBitrateMode(android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR).build())
+            .setRequestedVideoEncoderSettings(
+                VideoEncoderSettings.Builder()
+                    .setBitrate(plan.videoBitrate)
+                    .setBitrateMode(bitrateMode)
+                    .build()
+            )
             .setEnableFallback(true)
             .build()
         val t = Transformer.Builder(ctx)
@@ -93,10 +112,11 @@ object Compressor {
                 override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) = onDone(exportException)
             })
             .build()
-        // No effects and no clipping: full frame and duration; AAC audio is copied untouched.
-        val targetH = if (info.height > 0) (info.height and 1.inv()).coerceAtLeast(2) else 720
-        val effects = Effects(emptyList(), listOf(Presentation.createForHeight(targetH)))
-        val item = EditedMediaItem.Builder(MediaItem.fromUri(info.uri)).setEffects(effects).build()
+        val targetH = ((plan.outHeight ?: info.height).takeIf { it > 0 } ?: 720) and 1.inv()
+        val effects = Effects(emptyList(), listOf(Presentation.createForHeight(targetH.coerceAtLeast(2))))
+        val item = EditedMediaItem.Builder(MediaItem.fromUri(info.uri))
+            .setEffects(effects)
+            .build()
         t.start(item, out.absolutePath)
         return t
     }
@@ -178,7 +198,7 @@ class CompressVM(app: Application) : AndroidViewModel(app) {
                 minOf(o.width, o.height) >= minOf(info.width, info.height) - 16 &&
                 kotlin.math.abs(o.durationMs - info.durationMs) <= 1500
             if (!intact) {
-                if (hevc) run(info, Compressor.plan(info), out, false, i)
+                if (hevc) run(info, Compressor.plan(info), out, Compressor.hevcSupported(), i)
                 else { out.delete(); error = "Skipped ${info.name}: یہ فون اصل ریزولوشن/دورانیہ برقرار نہیں رکھ سکا۔"; next(i + 1) }
                 return@launch
             }
