@@ -33,7 +33,7 @@ data class VideoInfo(val uri: Uri, val name: String, val sizeBytes: Long, val du
 data class Plan(val targetBytes: Long, val videoBitrate: Int, val outHeight: Int?)
 
 object Compressor {
-    private const val RATIO = 0.12          // 1 GB -> ~125 MB
+    private const val RATIO = 0.17          // 1 GB -> 150-200 MB (~174 MB)
     private const val AUDIO_BPS = 192_000L
 
     fun probe(ctx: Context, uri: Uri): VideoInfo? {
@@ -79,8 +79,8 @@ object Compressor {
     fun start(ctx: Context, info: VideoInfo, plan: Plan, out: File, hevc: Boolean, onDone: (Exception?) -> Unit): Transformer {
         out.delete()
         val enc = DefaultEncoderFactory.Builder(ctx)
-            .setRequestedVideoEncoderSettings(VideoEncoderSettings.Builder().setBitrate(plan.videoBitrate).build())
-            .setEnableFallback(true)
+            .setRequestedVideoEncoderSettings(VideoEncoderSettings.Builder().setBitrate(plan.videoBitrate).setBitrateMode(android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR).build())
+            .setEnableFallback(false)
             .build()
         val t = Transformer.Builder(ctx)
             .setVideoMimeType(if (hevc) MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264)

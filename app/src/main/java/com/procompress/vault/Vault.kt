@@ -62,14 +62,14 @@ object Vault {
                     put(MediaStore.Video.Media.IS_PENDING, 1)
                 } else {
                     val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), GALLERY_FOLDER).apply { mkdirs() }
-                    put(MediaStore.Video.Media.DATA, File(dir, f.name).absolutePath)
+                    put(MediaStore.Video.Media.DATA, File(dir.apply { mkdirs() }, f.name).absolutePath)
                 }
             }
             val item = cr.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v) ?: return null
             u = item
             cr.openOutputStream(item)!!.use { o -> f.inputStream().use { it.copyTo(o) } }
             if (Build.VERSION.SDK_INT >= 29)
-                cr.update(item, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
+                cr.update(item, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0); put(MediaStore.Video.Media.SIZE, f.length()) }, null, null)
             Tracker.add(c, f.name, item.toString(), f.absolutePath, origBytes, f.length())
             item
         } catch (e: Exception) { u?.let { runCatching { cr.delete(it, null, null) } }; null }
