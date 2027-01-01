@@ -199,44 +199,45 @@ class CompressVM(app: Application) : AndroidViewModel(app) {
     private val pending = mutableListOf<Uri>()
     private var deletingAll = false
     private var failedCount = 0
-    private val deletedMsg = "اصل ویڈیو حذف ہو گئی اور کمپریس شدہ ویڈیو محفوظ کر دی گئی ہے۔"
-    private val keptMsg = "کمپریس شدہ ویڈیو والٹ میں محفوظ ہے، مگر اصل ویڈیو حذف نہ ہو سکی"
+    private val deletedMsg = "اصل ویڈیو ختم کر دی گئی؛ کمپریس شدہ ویڈیو گیلری میں محفوظ ہے۔"
+    private val keptMsg = "اصل ویڈیو برقرار ہے"
 
-    /** Copies each output into the vault and verifies it; only then are the originals deleted. */
-    fun saveAndDelete(items: List<Done>, move: Boolean) {
-        if (securing || items.isEmpty()) return
+    /** Deletes originals only where the compressed gallery copy is complete. Nothing goes to the vault. */
+    fun deleteOriginals() {
+        if (securing || originalsGone || done.isEmpty()) return
         securing = true; note = null
         viewModelScope.launch {
             val ctx = getApplication<Application>()
-            val saved = mutableListOf<Done>()
-            var error: String? = null
-            withContext(Dispatchers.IO) {
-                val store = com.procompress.vault.vault.localVaultStore(ctx)
-                val crypto = com.procompress.vault.vault.VaultCryptoStorage(ctx, store)
-                for (d in items) try {
-                    check(d.file.exists() && d.file.length() > 0) { "کمپریس شدہ فائل موجود نہیں" }
-                    try {
-                        val v = crypto.import(Uri.fromFile(d.file), com.procompress.vault.vault.VAULT_ROOT_ITEMS)
-                        check(store.file(v).exists() && v.size == d.file.length() && store.videos.any { it.id == v.id }) { "والٹ کاپی ادھوری ہے" }
-                    } catch (e: com.procompress.vault.vault.DuplicateVideoException) { } // identical copy already recorded
-                    saved.add(d)
-                } catch (e: Exception) { error = e.message }
-            }
-            deletingAll = !move && saved.size == items.size
-            failedCount = 0
-            if (!originalsGone) failedCount = withContext(Dispatchers.IO) {
-                com.procompress.vault.vault.GalleryRemover.queue(ctx, saved.map { it.info.uri }, pending)
-            }
-            if (move) {
-                saved.forEach { d ->
-                    d.gallery?.let { runCatching { ctx.contentResolver.delete(it, null, null) } }
-                    d.file.delete()
+            val items = done
+            val safe = withContext(Dispatchers.IO) {
+                items.filter { d ->
+                    d.gallery != null && d.file.length() > 0 && runCatching {
+                        ctx.contentResolver.openFileDescriptor(d.gallery, "r")?.use { it.statSize }
+                    }.getOrNull() == d.file.length()
                 }
-                done = done - saved.toSet()
+            }
+            // A new compressed output must never be a delete target.
+            val outputNames = items.map { it.file.name }.toSet()
+            val outputUris = items.mapNotNull { it.gallery }.toSet()
+            val outputIds = outputUris.mapNotNull { runCatching { android.content.ContentUris.parseId(it) }.getOrNull() }.toSet()
+            val targets = safe.filterNot { d ->
+                val source = d.info.uri
+                val id = runCatching {
+                    val media = com.procompress.vault.vault.GalleryRemover.mediaUri(source)
+                        ?: source.takeIf { it.authority == android.provider.MediaStore.AUTHORITY }
+                    media?.let { android.content.ContentUris.parseId(it) }
+                }.getOrNull()
+                source in outputUris || d.info.name in outputNames || (id != null && id in outputIds)
+            }
+            deletingAll = targets.size == items.size
+            pending.clear()
+            failedCount = withContext(Dispatchers.IO) {
+                com.procompress.vault.vault.GalleryRemover.queue(ctx, targets.map { it.info.uri }.distinct(), pending)
             }
             securing = false
-            if (error != null) note = "والٹ میں محفوظ نہ ہو سکی، اصل ویڈیو برقرار ہے: $error"
-            if (saved.isNotEmpty()) removePending()
+            if (safe.size < items.size) note = "$keptMsg: ${items.size - safe.size} ویڈیو کی کمپریس کاپی گیلری میں مکمل نہیں۔"
+            if (targets.size < safe.size) note = "کمپریس شدہ ویڈیو محفوظ رکھنے کے لیے ${safe.size - targets.size} فائل کو ہاتھ نہیں لگایا گیا۔"
+            if (targets.isNotEmpty()) removePending()
         }
     }
 

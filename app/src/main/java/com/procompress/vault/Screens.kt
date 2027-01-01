@@ -159,12 +159,12 @@ fun CompressScreen(vm: CompressVM, act: MainActivity) {
     val ctx = LocalContext.current
     var msg by remember { mutableStateOf<String?>(null) }
     var preview by remember { mutableIntStateOf(0) }
-    var vaultUri by remember { mutableStateOf<Uri?>(null) }
     val storage = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         if (it) vm.compress() else msg = "گیلری میں محفوظ کرنے کے لیے اسٹوریج کی اجازت ضروری ہے۔"
     }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { l ->
+        AppState.picking = false
         if (l.isNotEmpty()) { msg = null; preview = 0; vm.pick(l) }
     }
     val delLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
@@ -175,9 +175,9 @@ fun CompressScreen(vm: CompressVM, act: MainActivity) {
         vm.deleteRequest?.let { vm.deleteRequest = null; delLauncher.launch(IntentSenderRequest.Builder(it).build()) }
     }
     if (confirmDelete) AlertDialog(onDismissRequest = { confirmDelete = false },
-        title = { Text("اصل ویڈیو حذف کریں؟") },
-        text = { Text("کمپریس شدہ کاپی والٹ میں محفوظ کرنے کے بعد اصل ویڈیو مستقل حذف ہو جائے گی۔") },
-        confirmButton = { TextButton({ confirmDelete = false; vm.saveAndDelete(vm.done, false) }) { Text("حذف کریں") } },
+        title = { Text("Delete Video Original") },
+        text = { Text("گیلری میں کمپریس شدہ کاپی برقرار رہے گی؛ اصل ویڈیو مستقل ختم ہو جائے گی۔") },
+        confirmButton = { TextButton({ confirmDelete = false; vm.deleteOriginals() }) { Text("Delete Video Original") } },
         dismissButton = { TextButton({ confirmDelete = false }) { Text("منسوخ") } })
     DisposableEffect(vm.running) {
         if (vm.running) act.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -186,7 +186,7 @@ fun CompressScreen(vm: CompressVM, act: MainActivity) {
 
     val queue = vm.queue; val done = vm.done
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Button(onClick = { picker.launch(arrayOf("video/*")) }, enabled = !vm.running, modifier = Modifier.fillMaxWidth()) {
+        Button(onClick = { AppState.beginPick(); picker.launch(arrayOf("video/*")) }, enabled = !vm.running, modifier = Modifier.fillMaxWidth()) {
             Text("Pick Videos (select several)")
         }
         vm.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -233,27 +233,22 @@ fun CompressScreen(vm: CompressVM, act: MainActivity) {
                     }
                 }
                 done.forEachIndexed { i, d ->
-                    Card(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(d.info.name, fontWeight = FontWeight.Bold, maxLines = 1)
-                            Text("${fmt(d.info.sizeBytes)} → ${fmt(d.file.length())}", style = MaterialTheme.typography.bodySmall)
-                            Text(if (d.gallery != null) "✓ Movies/$GALLERY_FOLDER" else "گیلری میں محفوظ نہ ہو سکی؛ کاپی ایپ میں موجود ہے", style = MaterialTheme.typography.bodySmall)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = { preview = i }) { Text("Preview") }
-                                Button(enabled = !vm.securing && d.gallery != null, onClick = { msg = null; vaultUri = d.gallery }) { Text("🔒 Move to Vault") }
-                            }
-                        }
-                    }
+                    VideoRow(d.info.name, "${fmt(d.info.sizeBytes)} → ${fmt(d.file.length())}", d.file,
+                        onClick = { preview = i },
+                        extra = {
+                            Text(if (d.gallery != null) "✓ Movies/$GALLERY_FOLDER" else "گیلری میں محفوظ نہ ہو سکی؛ کاپی ایپ میں موجود ہے",
+                                style = MaterialTheme.typography.bodySmall)
+                        })
                 }
                 if (!vm.originalsGone && done.all { it.file.length() > 0 }) Button(
                     enabled = !vm.securing, modifier = Modifier.fillMaxWidth(), onClick = { msg = null; confirmDelete = true }
-                ) { Text("Delete Original Video / اصل ویڈیو حذف کریں") }
+                ) { Text("Delete Video Original") }
             }
             TextButton(onClick = { vm.reset(); preview = 0 }, modifier = Modifier.fillMaxWidth()) { Text("Compress more videos") }
         }
         if (vm.securing) LinearProgressIndicator(Modifier.fillMaxWidth())
         (vm.note ?: msg)?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
-        CompressedSection(vm, vaultUri) { vaultUri = it }
+        CompressedSection(vm)
     }
 }
 
@@ -297,10 +292,6 @@ fun PinPad(title: String, error: String?, bio: (() -> Unit)?, onPin: (String) ->
 @Composable
 fun VaultScreen(act: FragmentActivity) {
     val ctx = LocalContext.current
-    var hasPin by remember { mutableStateOf(Vault.hasPin(ctx)) }
-    var first by remember { mutableStateOf<String?>(null) }
-    var err by remember { mutableStateOf<String?>(null) }
-    val bioOk = Vault.canBio(ctx)
     // Registered above the lock gate so a result still arrives if the vault re-locks.
     val vm: VaultVM = viewModel()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
@@ -316,18 +307,10 @@ fun VaultScreen(act: FragmentActivity) {
         }
     }
 
-    if (!hasPin) {
-        PinPad(if (first == null) "Create a 4-digit PIN" else "Confirm your PIN", err, null) { p ->
-            val f = first
-            if (f == null) { first = p; err = null }
-            else if (f == p) { Vault.setPin(ctx, p); hasPin = true; AppState.unlocked = true; first = null; err = null }
-            else { err = "PINs don't match"; first = null }
-        }
-    } else if (!AppState.unlocked) {
-        LaunchedEffect(Unit) { if (bioOk) Vault.promptBio(act) { AppState.unlocked = true } }
-        PinPad("Enter PIN", err, if (bioOk) ({ Vault.promptBio(act) { AppState.unlocked = true } }) else null) { p ->
-            if (Vault.check(ctx, p)) { AppState.unlocked = true; err = null } else err = "Wrong PIN"
-        }
+    val lock = AppLock.type(ctx)
+    if (lock != null && lock != "none" && !AppState.unlocked) {
+        // While the whole app is locked, MainActivity's lock screen is the only prompt.
+        if (AppState.appUnlocked) LockCheck(act) { AppState.unlocked = true }
     } else {
         VaultContent(act, vm) { types ->
             AppState.beginPick()
@@ -348,6 +331,17 @@ class VaultVM(app: Application, private val saved: SavedStateHandle) : AndroidVi
     var removeAfter by mutableStateOf(true)
     var deleteRequest by mutableStateOf<IntentSender?>(null)
     private val pending = mutableListOf<Uri>()
+    var duplicateSources by mutableStateOf<List<Uri>>(emptyList()); private set
+
+    fun keepDuplicates() { duplicateSources = emptyList() }
+    fun deleteDuplicates() {
+        val uris = duplicateSources
+        duplicateSources = emptyList()
+        work {
+            val failed = withContext(Dispatchers.IO) { GalleryRemover.queue(getApplication(), uris, pending) }
+            removePending(if (failed == 0) "Duplicate copy removed." else "$failed کاپی حذف نہ ہو سکی؛ گیلری سے خود حذف کریں۔")
+        }
+    }
 
     private fun work(block: suspend () -> String) {
         if (busy) return
@@ -409,17 +403,18 @@ class VaultVM(app: Application, private val saved: SavedStateHandle) : AndroidVi
         work {
             val errors = mutableListOf<String>()
             var kept = 0
-            var duplicates = 0
-            var duplicateMsg = ""
+            val duplicates = mutableListOf<Uri>()
             for (u in uris) {
                 try {
                     withContext(Dispatchers.IO) { crypto.import(u, target) }
                     items = store.videos
                     if (remove) kept += withContext(Dispatchers.IO) { GalleryRemover.queue(getApplication(), listOf(u), pending) }
-                } catch (e: DuplicateVideoException) { duplicates++; duplicateMsg = "\n${e.message}" }
+                } catch (e: DuplicateVideoException) { duplicates.add(u) }
                 catch (e: Exception) { errors.add("${nameOf(u)}: ${e.message ?: "import failed"}") }
             }
-            val summary = "Added ${uris.size - errors.size - duplicates} of ${uris.size}." + duplicateMsg +
+            duplicateSources = duplicates
+            val summary = "Added ${uris.size - errors.size - duplicates.size} of ${uris.size}." +
+                (if (duplicates.isNotEmpty()) "\nیہ ویڈیو پہلے سے والٹ میں موجود ہے" else "") +
                 (if (kept > 0) " $kept اصل فائل(یں) حذف نہ ہو سکیں (اجازت یا جگہ دستیاب نہیں)؛ والٹ کاپی محفوظ ہے۔" else "") +
                 errors.joinToString("") { "\nCould not import $it" }
             removePending(summary)
@@ -434,6 +429,21 @@ class VaultVM(app: Application, private val saved: SavedStateHandle) : AndroidVi
         if (ok && Build.VERSION.SDK_INT < 30) { msg = removePending("Originals removed."); return }
         pending.clear()
         msg = if (ok) "Originals removed from gallery." else "Saved in vault. Originals were kept."
+    }
+
+    var shareRequest by mutableStateOf<Intent?>(null)
+    fun share(v: VaultVideo) = work {
+        shareRequest = withContext(Dispatchers.IO) { VaultExport.shareIntent(getApplication(), v) }; ""
+    }
+    fun saveToGallery(list: List<VaultVideo>) = work {
+        var saved = 0
+        val errors = mutableListOf<String>()
+        for (v in list) try {
+            msg = "گیلری میں محفوظ ہو رہی ہے: ${saved + errors.size + 1} / ${list.size}"
+            withContext(Dispatchers.IO) { VaultExport.saveToGallery(getApplication(), v) }
+            saved++
+        } catch (e: Exception) { errors.add("${v.name}: ${e.message}") }
+        "$saved ویڈیو گیلری (Movies/$GALLERY_FOLDER) میں محفوظ ہو گئی۔" + errors.joinToString("") { "\nناکام: $it" }
     }
 
     fun delete(v: VaultVideo) = work {
@@ -491,15 +501,45 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
         vm.open(v) { if (playing != null) { index = i; playing = it } }
     }
     LaunchedEffect(playing, index) { if (playing != null) playlist.getOrNull(index + 1)?.let { vm.preload(it) } }
+    var selected by remember { mutableStateOf(emptySet<String>()) }
+    var toSave by remember { mutableStateOf<List<VaultVideo>>(emptyList()) }
+    var gallery by remember { mutableStateOf(false) }
+    LaunchedEffect(current) { selected = emptySet() }
+    BackHandler(selected.isNotEmpty()) { selected = emptySet() }
+
     val storagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         AppState.picking = false
-        vm.msg = if (it) "Permission granted. Tap Restore again." else "Storage permission denied."
+        if (it) vm.saveToGallery(toSave) else vm.msg = "Storage permission denied."
+        toSave = emptyList()
+    }
+    fun save(list: List<VaultVideo>) {
+        if (Build.VERSION.SDK_INT < 29 && ctx.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            toSave = list; AppState.beginPick(); storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        } else vm.saveToGallery(list)
+        selected = emptySet()
+    }
+
+    val readPermission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_VIDEO else Manifest.permission.READ_EXTERNAL_STORAGE
+    val mediaPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        AppState.picking = false
+        if (ctx.checkSelfPermission(readPermission) == android.content.pm.PackageManager.PERMISSION_GRANTED) gallery = true
+        else pick(arrayOf("video/*")) // system multi-select picker when access is refused
+    }
+    fun openVideos() {
+        val wanted = if (Build.VERSION.SDK_INT < 29) arrayOf(readPermission, Manifest.permission.WRITE_EXTERNAL_STORAGE) else arrayOf(readPermission)
+        AppState.beginPick(); mediaPermission.launch(wanted)
+    }
+
+    val sharer = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { AppState.picking = false }
+    LaunchedEffect(vm.shareRequest) {
+        vm.shareRequest?.let { vm.shareRequest = null; AppState.beginPick(); sharer.launch(it) }
     }
 
     DisposableEffect(Unit) {
         act.window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         onDispose {
             act.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            VideoThumbs.clear()
             File(ctx.cacheDir, "vault_preview").deleteRecursively()
         }
     }
@@ -508,7 +548,12 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
         Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("🔓 $total item(s) here", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                OutlinedButton(onClick = { AppState.unlocked = false }) { Text("Lock") }
+                if (AppLock.type(ctx) != "none") OutlinedButton(onClick = { AppState.unlocked = false; AppState.appUnlocked = false }) { Text("Lock") }
+            }
+            if (selected.isNotEmpty()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("✓ ${selected.size} منتخب", Modifier.weight(1f), fontWeight = FontWeight.Bold)
+                Button(onClick = { save(here.filter { it.id in selected }) }, enabled = !vm.busy) { Text("Save to Gallery") }
+                TextButton(onClick = { selected = emptySet() }) { Text("Cancel") }
             }
             BackupControls { Auth.profile(act)?.let { vm.restoreVault(it.email) } }
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
@@ -539,41 +584,45 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
                     }
                 }
                 items(here, key = { "e_" + it.id }) { v ->
-                    Card(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(12.dp)) {
-                            Text(v.name, fontWeight = FontWeight.Bold, maxLines = 1)
-                            Text(fmt(v.size), style = MaterialTheme.typography.bodySmall)
-                            if (v.mime.startsWith("video/")) SyncBadge(v)
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (v.mime.startsWith("video/")) Button(onClick = {
-                                    val list = here.filter { it.mime.startsWith("video/") }
-                                    vm.open(v) { playlist = list; index = list.indexOf(v); playing = it }
-                                }, enabled = !vm.busy) { Text("Play") }
-                                if (v.mime.startsWith("image/")) Button(onClick = { vm.open(v) { photo = it } }, enabled = !vm.busy) { Text("View") }
-                                Spacer(Modifier.weight(1f))
-                                Box {
-                                    var menu by remember { mutableStateOf(false) }
-                                    TextButton(onClick = { menu = true }, enabled = !vm.busy) { Text("⋮") }
-                                    DropdownMenu(menu, { menu = false }) {
-                                        DropdownMenuItem({ Text("Move to Folder") }, { menu = false; moving = v })
-                                        DropdownMenuItem({ Text("Delete") }, { menu = false; deleting = v })
+                    val isVideo = v.mime.startsWith("video/")
+                    val ticked = v.id in selected
+                    val selecting = selected.isNotEmpty()
+                    val toggle = { selected = if (ticked) selected - v.id else selected + v.id }
+                    val open: (() -> Unit)? = when {
+                        vm.busy -> null
+                        selecting -> if (isVideo) toggle else null
+                        isVideo -> ({
+                            val list = here.filter { it.mime.startsWith("video/") }
+                            vm.open(v) { playlist = list; index = list.indexOf(v); playing = it }
+                        })
+                        v.mime.startsWith("image/") -> ({ vm.open(v) { photo = it } })
+                        else -> null
+                    }
+                    VideoRow(v.name, fmt(v.size), if (isVideo) localVaultStore(ctx).file(v) else null,
+                        icon = if (isVideo) "🎞" else if (v.mime.startsWith("image/")) "🖼" else "📄",
+                        onClick = open,
+                        onLongClick = if (isVideo && !vm.busy) ({ selected = selected + v.id }) else null,
+                        selected = if (selecting && isVideo) ticked else null,
+                        extra = { if (isVideo) SyncBadge(v) },
+                        trailing = {
+                            if (!selecting) Box {
+                                var menu by remember { mutableStateOf(false) }
+                                TextButton(onClick = { menu = true }, enabled = !vm.busy) { Text("⋮") }
+                                DropdownMenu(menu, { menu = false }) {
+                                    if (isVideo) {
+                                        DropdownMenuItem({ Text("Share") }, { menu = false; vm.share(v) })
+                                        DropdownMenuItem({ Text("Save to Gallery") }, { menu = false; save(listOf(v)) })
                                     }
+                                    DropdownMenuItem({ Text("Move to Folder") }, { menu = false; moving = v })
+                                    DropdownMenuItem({ Text("Delete") }, { menu = false; deleting = v })
                                 }
                             }
-                        }
-                    }
+                        })
                 }
                 items(files, key = { "p_" + it.name }) { f ->
-                    Card(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(12.dp)) {
-                            Text(f.name, fontWeight = FontWeight.Bold, maxLines = 1)
-                            Text(fmt(f.length()), style = MaterialTheme.typography.bodySmall)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = { playlist = emptyList(); playing = f }) { Text("Play") }
-                                TextButton(onClick = { f.delete(); rev++ }) { Text("Delete") }
-                            }
-                        }
-                    }
+                    VideoRow(f.name, fmt(f.length()), f,
+                        onClick = { playlist = emptyList(); playing = f },
+                        trailing = { TextButton(onClick = { f.delete(); rev++ }) { Text("Delete") } })
                 }
             }
         }
@@ -587,13 +636,16 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
         Column(Modifier.fillMaxWidth().padding(16.dp).navigationBarsPadding()) {
             TextButton(onClick = { sheet = false; naming = true }, modifier = Modifier.fillMaxWidth()) { Text("New Folder") }
             listOf("Add Photo" to "image/*", "Add Video" to "video/*", "Add File / Document" to "*/*").forEach { (label, type) ->
-                TextButton(onClick = { sheet = false; pick(arrayOf(type)) }, modifier = Modifier.fillMaxWidth()) { Text(label) }
+                TextButton(onClick = { sheet = false; if (type == "video/*") openVideos() else pick(arrayOf(type)) }, modifier = Modifier.fillMaxWidth()) { Text(label) }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(vm.removeAfter, { vm.removeAfter = it })
                 Text("Remove originals from gallery after saving")
             }
         }
+    }
+    if (gallery) VideoPickerDialog(vm.removeAfter, { vm.removeAfter = it }, onDismiss = { gallery = false }) {
+        gallery = false; vm.add(it)
     }
     if (naming) {
         var name by remember { mutableStateOf("") }
@@ -609,6 +661,11 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
             confirmButton = { TextButton({ renaming = null; vm.renameFolder(f, name) }, enabled = name.isNotBlank() && !vm.busy) { Text("Save") } },
             dismissButton = { TextButton({ renaming = null }) { Text("Cancel") } })
     }
+    if (vm.duplicateSources.isNotEmpty() && !vm.busy) AlertDialog(onDismissRequest = { vm.keepDuplicates() },
+        title = { Text("یہ ویڈیو پہلے سے والٹ میں موجود ہے") },
+        text = { Text("${vm.duplicateSources.size} اضافی کاپی باہر موجود ہے۔ ابھی ڈیلیٹ کریں؟") },
+        confirmButton = { TextButton({ vm.deleteDuplicates() }) { Text("Delete") } },
+        dismissButton = { TextButton({ vm.keepDuplicates() }) { Text("Keep") } })
     removing?.let { f ->
         AlertDialog(onDismissRequest = { removing = null }, title = { Text("Delete folder ${f.name}?") },
             text = { Text("Its subfolders and items move to ${vm.pathOf(f.parentFolderId)}. Nothing inside is deleted.") },

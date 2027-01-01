@@ -96,8 +96,8 @@ object Vault {
         })
         p.authenticate(
             BiometricPrompt.PromptInfo.Builder()
-                .setTitle("Unlock Vault")
-                .setNegativeButtonText("Use PIN")
+                .setTitle("Unlock")
+                .setNegativeButtonText("Cancel")
                 .setAllowedAuthenticators(BIOMETRIC_STRONG or BIOMETRIC_WEAK)
                 .build()
         )

@@ -33,7 +33,7 @@ private const val ALIAS = "procompress_vault_master"
 
 private const val HASH_BUF = 64 * 1024
 
-class DuplicateVideoException : Exception("یہ ویڈیو پہلے سے والٹ میں موجود ہے، اس لیے دوسری کاپی حذف کر دی گئی ہے۔")
+class DuplicateVideoException : Exception("یہ ویڈیو پہلے سے والٹ میں موجود ہے")
 
 private fun MessageDigest.hex() = digest().joinToString("") { "%02x".format(it) }
 
@@ -82,13 +82,15 @@ class VaultCryptoStorage(private val context: Context, private val store: VaultF
         if (uri.scheme == "file") File(uri.path!!).let { name = it.name; expected = it.length(); if (it.extension == "mp4") mime = "video/mp4" }
         var video = VaultVideo(UUID.randomUUID().toString(), folderId, name, mime, 0)
         if (mime.startsWith("video/")) {
+            val source = context.contentResolver.openInputStream(uri)!!.use { sha256(it) }
+            if (isDuplicate(source)) throw DuplicateVideoException()
             val target = store.pcv(video)
             val (sha, size) = context.contentResolver.openInputStream(uri)!!.use { Pcv.encrypt(context, it, target) }
             val original = if (uri.scheme == "file") OriginalHashes.get(context, name) else null
             video = video.copy(size = size, origSha = original ?: sha, sha = sha)
             try {
                 check(expected < 0 || size == expected) { "Incomplete copy" }
-                if (isDuplicate(sha, size)) throw DuplicateVideoException()
+                check(sha == source) { "Source changed while copying" }
                 store.add(video)
             } catch (e: Exception) { target.delete(); throw e }
             if (original != null) OriginalHashes.remove(context, name)
@@ -149,14 +151,10 @@ class VaultCryptoStorage(private val context: Context, private val store: VaultF
         }
     }
 
-    /** Matches by hash only; size just decides whether an old record without hashes needs hashing. */
-    private fun isDuplicate(sha: String, size: Long): Boolean = store.videos.any { v ->
-        if (!v.mime.startsWith("video/") || !store.file(v).exists()) return@any false
-        if (v.sha.isNotEmpty()) return@any sha == v.sha || sha == v.origSha
-        if (v.size != size) return@any false
-        val old = runCatching { storedSha(v) }.getOrNull() ?: return@any false
-        store.update(v.copy(origSha = old, sha = old))
-        old == sha
+    /** True only for identical content whose vault copy still decrypts to the same SHA-256. */
+    private fun isDuplicate(sha: String): Boolean = store.videos.any { v ->
+        v.mime.startsWith("video/") && store.file(v).exists() && (v.sha.isEmpty() || v.sha == sha) &&
+            runCatching { storedSha(v) }.getOrNull() == sha
     }
 
     private fun storedSha(v: VaultVideo): String {

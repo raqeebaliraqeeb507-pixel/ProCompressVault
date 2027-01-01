@@ -1,6 +1,7 @@
 package com.procompress.vault.vault
 
 import android.content.Context
+import android.media.MediaDataSource
 import android.net.Uri
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -124,20 +125,60 @@ object Pcv {
         } finally { temp.delete() }
     }
 
-    fun sha(c: Context, f: File): Pair<String, Long> {
-        val md = MessageDigest.getInstance("SHA-256")
-        var total = 0L
+    fun decrypt(c: Context, f: File, out: OutputStream) {
         DataInputStream(f.inputStream().buffered()).use { input ->
             val key = fileKey(c, input)
             var i = 0L
             do {
                 val last = input.readBoolean()
                 val enc = ByteArray(input.readInt()).also { input.readFully(it) }
-                val plain = chunk(Cipher.DECRYPT_MODE, key, i++, last).doFinal(enc)
-                md.update(plain); total += plain.size
+                out.write(chunk(Cipher.DECRYPT_MODE, key, i++, last).doFinal(enc))
             } while (!last)
         }
+        out.flush()
+    }
+
+    fun sha(c: Context, f: File): Pair<String, Long> {
+        val md = MessageDigest.getInstance("SHA-256")
+        var total = 0L
+        decrypt(c, f, object : OutputStream() {
+            override fun write(b: Int) { md.update(b.toByte()); total++ }
+            override fun write(b: ByteArray, off: Int, len: Int) { md.update(b, off, len); total += len }
+        })
         return md.digest().hx() to total
+    }
+
+    /** Random access for thumbnails; decrypts one chunk at a time in memory. */
+    fun retrieverSource(c: Context, f: File): MediaDataSource {
+        val file = RandomAccessFile(f, "r")
+        val key = try { fileKey(c, file) } catch (e: Exception) { file.close(); throw e }
+        val body = f.length() - HEADER
+        val chunks = (body + SIZE + 20) / (SIZE + 21L)
+        val total = body - chunks * 21
+        return object : MediaDataSource() {
+            private var cached = -1L
+            private var plain = ByteArray(0)
+
+            @Synchronized override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+                if (size == 0) return 0
+                if (position >= total) return -1
+                val i = position / SIZE
+                if (i != cached) {
+                    file.seek(HEADER + i * (SIZE + 21L))
+                    file.readBoolean()
+                    val enc = ByteArray(file.readInt()).also { file.readFully(it) }
+                    plain = chunk(Cipher.DECRYPT_MODE, key, i, i == chunks - 1).doFinal(enc)
+                    cached = i
+                }
+                val from = (position % SIZE).toInt()
+                val n = minOf(size, plain.size - from)
+                System.arraycopy(plain, from, buffer, offset, n)
+                return n
+            }
+
+            override fun getSize() = total
+            override fun close() = file.close()
+        }
     }
 
     /** Decrypts in memory, one chunk at a time; nothing plain is written to disk. */

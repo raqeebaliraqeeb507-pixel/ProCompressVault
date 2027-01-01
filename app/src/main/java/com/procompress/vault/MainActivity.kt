@@ -33,6 +33,8 @@ import kotlinx.coroutines.tasks.await
 
 object AppState {
     var unlocked by mutableStateOf(false)
+    var appUnlocked by mutableStateOf(false)
+    var everUnlocked by mutableStateOf(false) // false until the first unlock of this process
     var picking = false // true while a system picker or dialog we opened is on top
     var pickStarted = 0L
     fun beginPick() { picking = true; pickStarted = android.os.SystemClock.elapsedRealtime() }
@@ -41,6 +43,7 @@ object AppState {
 class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        VaultExport.cleanShares(this)
         StartAppSDK.init(this, "211152866", false)
         com.startapp.sdk.adsbase.StartAppAd.showAd(this)
         setContent {
@@ -51,9 +54,9 @@ class MainActivity : AppCompatActivity() {
     }
     override fun onStart() {
         super.onStart()
-        if (AppState.picking && android.os.SystemClock.elapsedRealtime() - AppState.pickStarted > 120_000) AppState.unlocked = false
+        if (AppState.picking && android.os.SystemClock.elapsedRealtime() - AppState.pickStarted > 120_000) { AppState.unlocked = false; AppState.appUnlocked = false }
     }
-    override fun onStop() { super.onStop(); if (!AppState.picking) AppState.unlocked = false }
+    override fun onStop() { super.onStop(); if (!AppState.picking && !isChangingConfigurations) { AppState.unlocked = false; AppState.appUnlocked = false } }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -107,6 +110,20 @@ fun Root(act: MainActivity) {
         }
     }
 
+    var lockType by remember { mutableStateOf(AppLock.type(act)) }
+    fun opened() { lockType = AppLock.type(act); AppState.appUnlocked = true; AppState.everUnlocked = true }
+
+    // After Forgot Password: choose a new lock (or none) before anything else.
+    if (remember(AppLock.changes) { AppLock.resetPending(act) }) {
+        LockSetup(onExit = { AppLock.disable(act); opened() }, onDone = { opened() })
+        return
+    }
+    // A fresh start with a lock: nothing inside the app is composed until it is opened.
+    if (!AppState.everUnlocked && remember(AppLock.changes) { AppLock.isLocked(act) }) {
+        LockCheck(act) { opened(); if (screen == "vault") AppState.unlocked = true }
+        return
+    }
+
     val account = profile
     if (account == null) {
         LaunchedEffect(Unit) { if (!autoAsked) { autoAsked = true; signIn() } }
@@ -136,12 +153,19 @@ fun Root(act: MainActivity) {
         Backup.sync(act, account.email)
     }
 
+    var changingLock by remember { mutableStateOf(false) }
+    if (lockType == null) {
+        LockSetup(onExit = { AppLock.disable(act); opened() }, onDone = { opened() })
+        return
+    }
+
     ModalNavigationDrawer(
         drawerState = drawer,
         drawerContent = {
             ModalDrawerSheet {
                 NavigationDrawerItem(label = { Text("🎬  Compress") }, selected = screen == "compress", onClick = { go("compress") })
                 NavigationDrawerItem(label = { Text("🔒  Locked Vault") }, selected = screen == "vault", onClick = { go("vault") })
+                NavigationDrawerItem(label = { Text("🔑  App Lock") }, selected = false, onClick = { changingLock = true; scope.launch { drawer.close() } })
             }
         }
     ) {
@@ -164,6 +188,23 @@ fun Root(act: MainActivity) {
                 if (screen == "vault") VaultScreen(act) else CompressScreen(vm, act)
             }
         }
+    }
+
+    if (changingLock) LockDialog(onBack = { changingLock = false }) {
+        LockSetup(onExit = { changingLock = false },
+            onDone = { changingLock = false; opened() })
+    }
+    // Drawn as its own window so it also covers players, while launchers underneath stay alive.
+    if (remember(AppLock.changes) { AppLock.isLocked(act) } && !AppState.appUnlocked) LockDialog(onBack = { act.moveTaskToBack(true) }) {
+        LockCheck(act) { AppState.appUnlocked = true; if (screen == "vault") AppState.unlocked = true }
+    }
+}
+
+@Composable
+private fun LockDialog(onBack: () -> Unit, content: @Composable () -> Unit) {
+    androidx.compose.ui.window.Dialog(onDismissRequest = onBack,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false)) {
+        Surface(Modifier.fillMaxSize()) { content() }
     }
 }
 

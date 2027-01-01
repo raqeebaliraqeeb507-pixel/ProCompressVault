@@ -63,113 +63,18 @@ class BackupWorker(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
     }
 }
 
-class VaultAddVM(app: Application) : AndroidViewModel(app) {
-    var busy by mutableStateOf(false); private set
-    var msg by mutableStateOf<String?>(null); private set
-    var version by mutableIntStateOf(0); private set
-    var deleteRequest by mutableStateOf<IntentSender?>(null)
-    private val pending = mutableListOf<Uri>()
-    private var removed: () -> Unit = {}
-
-    fun add(video: GalleryVideo, encryptAndDelete: Boolean, onRemoved: () -> Unit) {
-        if (busy) return
-        busy = true; msg = if (encryptAndDelete) "انکرپشن جاری…" else "کاپی ہو رہی ہے…"
-        viewModelScope.launch {
-            val ctx = getApplication<Application>()
-            try {
-                var saved: VaultVideo? = null
-                withContext(Dispatchers.IO) {
-                    val crypto = VaultCryptoStorage(ctx, localVaultStore(ctx))
-                    try { saved = crypto.import(video.uri, VAULT_ROOT_ITEMS, encryptAndDelete) }
-                    catch (e: DuplicateVideoException) { } // a verified copy is already in the vault
-                    Unit
-                }
-                if (!encryptAndDelete) { stop("والٹ میں کاپی ہو گئی؛ گیلری کی ویڈیو برقرار ہے۔"); return@launch }
-                msg = "بیک اپ مکمل ہونے کا انتظار…"
-                VaultSync.enqueue(ctx)
-                val metered = ctx.getSystemService(android.net.ConnectivityManager::class.java).isActiveNetworkMetered
-                val backedUp = !(VaultSync.wifiOnly(ctx) && metered) && kotlinx.coroutines.withTimeoutOrNull(600_000) {
-                    while (localVaultStore(ctx).videos.filter { saved == null || it.id == saved?.id }
-                            .any { VaultSync.state(ctx, it) != SyncState.Synced }) kotlinx.coroutines.delay(2000)
-                    true
-                } == true
-                if (!backedUp) {
-                    stop("ویڈیو والٹ میں محفوظ ہے۔ بیک اپ ابھی باقی ہے، اس لیے گیلری کاپی حذف نہیں کی گئی۔")
-                    return@launch
-                }
-                removed = onRemoved
-                pending.clear()
-                check(GalleryRemover.queue(ctx, listOf(video.uri), pending) == 0) { "گیلری فائل کی شناخت نہ ہو سکی" }
-                removeNext()
-            } catch (e: Exception) { pending.clear(); stop("ناکام، گیلری ویڈیو برقرار ہے: ${e.message}") }
-        }
-    }
-
-    private fun removeNext() {
-        val dialog = GalleryRemover.remove(getApplication(), pending)
-        if (dialog != null) deleteRequest = dialog
-        else { removed(); stop("انکرپٹ اور بیک اپ مکمل؛ گیلری کاپی حذف ہو گئی۔") }
-    }
-
-    fun onDeleteResult(ok: Boolean) {
-        if (!ok) { pending.clear(); stop("والٹ میں محفوظ ہے؛ آپ نے گیلری کاپی حذف کرنے کی اجازت نہیں دی۔"); return }
-        if (Build.VERSION.SDK_INT >= 30) pending.clear()
-        try { removeNext() } catch (e: Exception) { pending.clear(); stop("گیلری کاپی حذف نہ ہو سکی: ${e.message}") }
-    }
-
-    private fun stop(text: String) { msg = text; busy = false; version++ }
-}
-
-/** The Compress section's view of Movies/ProCompressVault, plus the "add to vault" dialog. */
+/** The Compress section's view of Movies/ProCompressVault. */
 @Composable
-fun CompressedSection(compress: CompressVM, asked: Uri?, ask: (Uri?) -> Unit) {
+fun CompressedSection(compress: CompressVM) {
     val ctx = LocalContext.current
-    val vm: VaultAddVM = viewModel()
     var videos by remember { mutableStateOf(emptyList<GalleryVideo>()) }
     var playing by remember { mutableStateOf<GalleryVideo?>(null) }
-    LaunchedEffect(vm.version, compress.done) { videos = withContext(Dispatchers.IO) { galleryVideos(ctx) } }
-
-    val deleter = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
-        vm.onDeleteResult(it.resultCode == Activity.RESULT_OK)
-    }
-    LaunchedEffect(vm.deleteRequest) {
-        vm.deleteRequest?.let { vm.deleteRequest = null; deleter.launch(IntentSenderRequest.Builder(it).build()) }
-    }
+    LaunchedEffect(compress.done) { videos = withContext(Dispatchers.IO) { galleryVideos(ctx) } }
 
     Text("📁 $GALLERY_FOLDER", fontWeight = FontWeight.Bold)
-    if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-    vm.msg?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
     if (videos.isEmpty()) Text("ابھی کوئی کمپریس شدہ ویڈیو نہیں۔", style = MaterialTheme.typography.bodySmall)
     videos.forEach { v ->
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(12.dp)) {
-                Text(v.name, maxLines = 1, fontWeight = FontWeight.Bold)
-                Text(fmt(v.size), style = MaterialTheme.typography.bodySmall)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { playing = v }) { Text("Play") }
-                    OutlinedButton(onClick = { ask(v.uri) }, enabled = !vm.busy) { Text("🔒 والٹ میں ڈالیں") }
-                }
-            }
-        }
-    }
-
-    videos.firstOrNull { it.uri == asked }?.let { v ->
-        fun choose(encryptAndDelete: Boolean) {
-            ask(null)
-            vm.add(v, encryptAndDelete) {
-                File(Vault.compressedDir(ctx), v.name).delete() // the app's private copy must not survive
-                compress.done = compress.done.filterNot { it.file.name == v.name }
-            }
-        }
-        AlertDialog(onDismissRequest = { ask(null) },
-            title = { Text("والٹ میں ڈالیں") },
-            text = {
-                Column {
-                    TextButton(onClick = { choose(true) }, enabled = !vm.busy) { Text("انکرپٹ کریں اور اصل ویڈیو ڈیلیٹ کریں") }
-                    TextButton(onClick = { choose(false) }, enabled = !vm.busy) { Text("صرف والٹ میں کاپی کریں") }
-                }
-            },
-            confirmButton = { TextButton({ ask(null) }) { Text("منسوخ") } })
+        key(v.uri) { VideoRow(v.name, fmt(v.size), v.uri, onClick = { playing = v }) }
     }
 
     playing?.let { v ->
