@@ -33,7 +33,7 @@ import kotlinx.coroutines.tasks.await
 
 object AppState {
     var unlocked by mutableStateOf(false)
-    var appUnlocked by mutableStateOf(false)
+    var appUnlocked by mutableStateOf(true)
     var everUnlocked by mutableStateOf(false) // false until the first unlock of this process
     var picking = false // true while a system picker or dialog we opened is on top
     var pickStarted = 0L
@@ -54,9 +54,10 @@ class MainActivity : AppCompatActivity() {
     }
     override fun onStart() {
         super.onStart()
-        if (AppState.picking && android.os.SystemClock.elapsedRealtime() - AppState.pickStarted > 120_000) { AppState.unlocked = false; AppState.appUnlocked = false }
+        if (AppState.picking && android.os.SystemClock.elapsedRealtime() - AppState.pickStarted > 120_000) { AppState.unlocked = false; AppState.appUnlocked = true }
     }
-    override fun onStop() { super.onStop(); if (!AppState.picking && !isChangingConfigurations) { AppState.unlocked = false; AppState.appUnlocked = false } }
+    override fun onResume() { super.onResume(); window.setFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE, android.view.WindowManager.LayoutParams.FLAG_SECURE) }
+    override fun onStop() { super.onStop(); if (!AppState.picking && !isChangingConfigurations) { AppState.unlocked = false; AppState.appUnlocked = true } }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

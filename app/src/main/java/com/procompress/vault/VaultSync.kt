@@ -64,6 +64,8 @@ private class Drive(private val token: String) {
     suspend fun upload(c: Context, name: String, file: File) {
         val prefs = c.getSharedPreferences("vault_uploads", Context.MODE_PRIVATE)
         val total = file.length()
+        val pctPrefs = c.getSharedPreferences("vault_upload_pct", Context.MODE_PRIVATE)
+        val pctKey = name.removeSuffix(".pcv")
         val saved = "${Auth.profile(c)?.email}_${name}_${total}_${file.lastModified()}"
         var url = prefs.getString(saved, null)
         var offset = url?.let { u ->
@@ -90,6 +92,8 @@ private class Drive(private val token: String) {
                 val con = put(url!!, "bytes $at-${at + n - 1}/$total", n)
                 con.outputStream.use { it.write(buf, 0, n) }
                 at = received(con, total) ?: error("Upload session expired")
+                val pct = if (total > 0L) ((at * 100L) / total).toInt().coerceIn(0, 100) else 100
+                pctPrefs.edit().putInt(pctKey, pct).apply()
             }
         }
         prefs.edit().remove(saved).apply()
@@ -133,7 +137,7 @@ object VaultSync {
     fun state(c: Context, v: VaultVideo) = when {
         syncingKey == key(v) -> SyncState.Syncing
         key(v) in set(c, "synced") -> SyncState.Synced
-        else -> SyncState.Pending
+        else -> SyncState.Syncing
     }
     fun markDeleted(c: Context, v: VaultVideo) {
         save(c, "deleted", set(c, "deleted") + v.id)

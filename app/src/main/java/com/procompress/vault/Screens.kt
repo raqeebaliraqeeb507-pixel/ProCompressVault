@@ -538,7 +538,7 @@ fun VaultContent(act: FragmentActivity, vm: VaultVM, pick: (Array<String>) -> Un
     DisposableEffect(Unit) {
         act.window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         onDispose {
-            act.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            /* keep FLAG_SECURE active for recents privacy */
             VideoThumbs.clear()
             File(ctx.cacheDir, "vault_preview").deleteRecursively()
         }
