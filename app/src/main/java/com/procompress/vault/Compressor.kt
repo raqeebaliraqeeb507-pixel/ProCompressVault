@@ -19,6 +19,8 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.effect.Presentation
+import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
@@ -80,7 +82,7 @@ object Compressor {
         out.delete()
         val enc = DefaultEncoderFactory.Builder(ctx)
             .setRequestedVideoEncoderSettings(VideoEncoderSettings.Builder().setBitrate(plan.videoBitrate).setBitrateMode(android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR).build())
-            .setEnableFallback(false)
+            .setEnableFallback(true)
             .build()
         val t = Transformer.Builder(ctx)
             .setVideoMimeType(if (hevc) MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264)
@@ -92,7 +94,9 @@ object Compressor {
             })
             .build()
         // No effects and no clipping: full frame and duration; AAC audio is copied untouched.
-        val item = EditedMediaItem.Builder(MediaItem.fromUri(info.uri)).build()
+        val targetH = if (info.height > 0) (info.height and 1.inv()).coerceAtLeast(2) else 720
+        val effects = Effects(emptyList(), listOf(Presentation.createForHeight(targetH)))
+        val item = EditedMediaItem.Builder(MediaItem.fromUri(info.uri)).setEffects(effects).build()
         t.start(item, out.absolutePath)
         return t
     }
