@@ -19,6 +19,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
@@ -69,14 +70,14 @@ object Compressor {
         val target = (i.sizeBytes * RATIO).toLong().coerceAtLeast(256_000L)
         val secs = (i.durationMs / 1000.0).coerceAtLeast(1.0)
         val srcTotalBps = ((i.sizeBytes * 8.0) / secs).toLong()
-        val maxAllowedVideoBps = ((srcTotalBps * 0.25).toLong() - AUDIO_BPS).coerceAtLeast(350_000L)
-        val desiredVideoBps = ((target * 8.0) / secs).toLong() - AUDIO_BPS
-        val vb = minOf(desiredVideoBps, maxAllowedVideoBps).coerceIn(350_000L, 4_500_000L).toInt()
+        val maxVideoBps = ((srcTotalBps * 0.22).toLong() - AUDIO_BPS).coerceAtLeast(300_000L)
+        val targetVideoBps = ((target * 8.0) / secs).toLong() - AUDIO_BPS
+        val vb = minOf(targetVideoBps, maxVideoBps).coerceIn(300_000L, 3_500_000L).toInt()
+        val rawH = if (i.height > 0) i.height else 720
         val outH = when {
-            i.height > 1080 -> 1080
-            i.height > 720 && vb < 1_800_000 -> 720
-            i.height > 0 -> (i.height and 1.inv()).coerceAtLeast(2)
-            else -> 720
+            rawH > 1080 -> 1080
+            rawH > 720 -> 720
+            else -> ((rawH - 2).coerceAtLeast(360)) and 1.inv()
         }
         return Plan(target, vb, outH)
     }
@@ -89,16 +90,12 @@ object Compressor {
 
     fun start(ctx: Context, info: VideoInfo, plan: Plan, out: File, hevc: Boolean, onDone: (Exception?) -> Unit): Transformer {
         out.delete()
-        val bitrateMode = if (hevc) {
-            android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-        } else {
-            android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
-        }
+        val mode = android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
         val enc = DefaultEncoderFactory.Builder(ctx)
             .setRequestedVideoEncoderSettings(
                 VideoEncoderSettings.Builder()
                     .setBitrate(plan.videoBitrate)
-                    .setBitrateMode(bitrateMode)
+                    .setBitrateMode(mode)
                     .build()
             )
             .setEnableFallback(true)
@@ -112,12 +109,16 @@ object Compressor {
                 override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) = onDone(exportException)
             })
             .build()
-        val targetH = ((plan.outHeight ?: info.height).takeIf { it > 0 } ?: 720) and 1.inv()
-        val effects = Effects(emptyList(), listOf(Presentation.createForHeight(targetH.coerceAtLeast(2))))
+        val targetH = ((plan.outHeight ?: 720) and 1.inv()).coerceAtLeast(2)
+        val effects = Effects(emptyList(), listOf(Presentation.createForHeight(targetH)))
         val item = EditedMediaItem.Builder(MediaItem.fromUri(info.uri))
+            .setRemoveAudio(false)
             .setEffects(effects)
             .build()
-        t.start(item, out.absolutePath)
+        val composition = Composition.Builder(EditedMediaItemSequence(item))
+            .setHdrMode(Composition.HDR_MODE_EXPERIMENTAL_FORCE_INTERPRET_HDR_AS_SDR)
+            .build()
+        t.start(composition, out.absolutePath)
         return t
     }
 }
