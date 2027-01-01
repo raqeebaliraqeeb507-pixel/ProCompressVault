@@ -36,8 +36,8 @@ data class VideoInfo(val uri: Uri, val name: String, val sizeBytes: Long, val du
 data class Plan(val targetBytes: Long, val videoBitrate: Int, val outHeight: Int?)
 
 object Compressor {
-    private const val RATIO = 0.17          // 1 GB -> 150-200 MB (~174 MB)
-    private const val AUDIO_BPS = 192_000L
+    private const val RATIO = 0.20          // 1 GB -> ~200 MB
+    private const val AUDIO_BPS = 160_000L  // estimate of the source audio track
 
     fun probe(ctx: Context, uri: Uri): VideoInfo? {
         return try {
@@ -66,19 +66,22 @@ object Compressor {
         } catch (e: Exception) { null }
     }
 
-    fun plan(i: VideoInfo): Plan {
-        val target = (i.sizeBytes * RATIO).toLong().coerceAtLeast(256_000L)
+    /** [scale] lowers the bitrate on retries; [maxShortSide] caps the resolution (1080 = 1080p). */
+    fun plan(i: VideoInfo, scale: Double = 1.0, maxShortSide: Int = 1080): Plan {
         val secs = (i.durationMs / 1000.0).coerceAtLeast(1.0)
-        val srcTotalBps = ((i.sizeBytes * 8.0) / secs).toLong()
-        val maxVideoBps = ((srcTotalBps * 0.22).toLong() - AUDIO_BPS).coerceAtLeast(300_000L)
-        val targetVideoBps = ((target * 8.0) / secs).toLong() - AUDIO_BPS
-        val vb = minOf(targetVideoBps, maxVideoBps).coerceIn(300_000L, 3_500_000L).toInt()
-        val rawH = if (i.height > 0) i.height else 720
-        val outH = when {
-            rawH > 1080 -> 1080
-            rawH > 720 -> 720
-            else -> ((rawH - 2).coerceAtLeast(360)) and 1.inv()
-        }
+        val srcBps = ((i.sizeBytes * 8.0) / secs).toLong()
+        val wanted = (srcBps * RATIO).toLong() - AUDIO_BPS
+        // The quality floor must never come close to the source bitrate, or the file cannot shrink.
+        val floor = minOf(250_000L, srcBps * 4 / 10).coerceAtLeast(100_000L)
+        val vb = (wanted.coerceIn(floor, 8_000_000L) * scale).toLong().coerceAtLeast(100_000L).toInt()
+        val target = (((vb + AUDIO_BPS) * secs) / 8).toLong().coerceAtMost(i.sizeBytes)
+        // null = keep the original resolution (portrait and landscape alike).
+        // Low bitrates look better at a smaller frame (long videos).
+        val side = minOf(maxShortSide, if (vb < 500_000) 480 else if (vb < 1_200_000) 720 else 1080)
+        val short = minOf(i.width, i.height)
+        val outH = if (short > side)
+            ((i.height.toLong() * side / short).toInt()) and 1.inv()
+        else null
         return Plan(target, vb, outH)
     }
 
@@ -90,7 +93,7 @@ object Compressor {
 
     fun start(ctx: Context, info: VideoInfo, plan: Plan, out: File, hevc: Boolean, onDone: (Exception?) -> Unit): Transformer {
         out.delete()
-        val mode = android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+        val mode = android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
         val enc = DefaultEncoderFactory.Builder(ctx)
             .setRequestedVideoEncoderSettings(
                 VideoEncoderSettings.Builder()
@@ -109,8 +112,8 @@ object Compressor {
                 override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) = onDone(exportException)
             })
             .build()
-        val targetH = ((plan.outHeight ?: 720) and 1.inv()).coerceAtLeast(2)
-        val effects = Effects(emptyList(), listOf(Presentation.createForHeight(targetH)))
+        val videoEffects = plan.outHeight?.let { listOf(Presentation.createForHeight(it)) } ?: emptyList()
+        val effects = Effects(emptyList(), videoEffects)
         val item = EditedMediaItem.Builder(MediaItem.fromUri(info.uri))
             .setRemoveAudio(false)
             .setEffects(effects)
@@ -170,38 +173,50 @@ class CompressVM(app: Application) : AndroidViewModel(app) {
         val info = queue[i]
         val out = File(Vault.compressedDir(getApplication()), "PC_${System.currentTimeMillis()}_$i.mp4")
         currentOut = out
-        run(info, Compressor.plan(info), out, Compressor.hevcSupported(), i)
+        run(info, out, i, 0, 1.0)
     }
 
-    private fun run(info: VideoInfo, plan: Plan, out: File, hevc: Boolean, i: Int) {
+    // Attempt 0: HEVC (if available). 1 and 2: H.264, bitrate corrected by how far the last output overshot.
+    private val lastAttempt = 2
+
+    private fun run(info: VideoInfo, out: File, i: Int, attempt: Int, scale: Double) {
+        if (!running) return
+        val hevc = attempt == 0 && Compressor.hevcSupported()
+        val plan = Compressor.plan(info, scale, if (attempt < lastAttempt) 1080 else 720)
         codec = if (hevc) "H.265 (HEVC)" else "H.264"
-        val fail = { e: Exception ->
-            if (hevc) run(info, plan, out, false, i)
-            else { out.delete(); error = "Skipped ${info.name}: ${e.message}"; next(i + 1) }
+        progress = 0
+        val fail = { reason: String, nextScale: Double ->
+            if (attempt < lastAttempt) run(info, out, i, attempt + 1, nextScale)
+            else { out.delete(); error = "Skipped ${info.name}: $reason"; next(i + 1) }
         }
         try {
             transformer = Compressor.start(getApplication(), info, plan, out, hevc) { e ->
                 h.removeCallbacks(poller)
-                if (e == null) finish(info, out, i, hevc) else fail(e)
+                if (e == null) finish(info, plan, out, i, attempt, scale, fail) else fail(e.message ?: "export failed", scale)
             }
             h.removeCallbacks(poller); h.post(poller)
-        } catch (e: Exception) { fail(e) }
+        } catch (e: Exception) { fail(e.message ?: "export failed", scale) }
     }
 
-    private fun finish(info: VideoInfo, out: File, i: Int, hevc: Boolean) {
+    private fun finish(info: VideoInfo, plan: Plan, out: File, i: Int, attempt: Int, scale: Double, fail: (String, Double) -> Unit) {
         progress = 100
         viewModelScope.launch {
             val o = withContext(Dispatchers.IO) { Compressor.probe(getApplication(), Uri.fromFile(out)) }
             if (!running) return@launch
-            // Encoder fallback can shrink the frame silently; never accept such an output.
+            // Compare with the planned resolution, not the source one: a planned downscale is not an error.
+            val expH = plan.outHeight ?: info.height
+            val expW = if (info.height > 0) (info.width.toLong() * expH / info.height).toInt() else info.width
             val intact = o != null &&
-                maxOf(o.width, o.height) >= maxOf(info.width, info.height) - 16 &&
-                minOf(o.width, o.height) >= minOf(info.width, info.height) - 16 &&
+                maxOf(o.width, o.height) >= maxOf(expW, expH) - 16 &&
+                minOf(o.width, o.height) >= minOf(expW, expH) - 16 &&
                 kotlin.math.abs(o.durationMs - info.durationMs) <= 1500
-            if (!intact) {
-                if (hevc) run(info, Compressor.plan(info), out, Compressor.hevcSupported(), i)
-                else { out.delete(); error = "Skipped ${info.name}: یہ فون اصل ریزولوشن/دورانیہ برقرار نہیں رکھ سکا۔"; next(i + 1) }
-                return@launch
+            if (!intact) { fail("یہ فون اس ویڈیو کو درست طرح انکوڈ نہیں کر سکا۔", scale); return@launch }
+            // Aim for the target (1 GB -> ~200 MB). If the encoder overshoots, ask for proportionally less.
+            val target = Compressor.plan(info).targetBytes
+            val limit = if (attempt < lastAttempt) (target * 1.2).toLong() else (info.sizeBytes * 0.95).toLong()
+            if (out.length() > limit) {
+                val next = scale * (target.toDouble() / out.length()).coerceIn(0.3, 0.9)
+                fail("سائز مطلوبہ حد تک کم نہیں ہوا۔", next); return@launch
             }
             val u = withContext(Dispatchers.IO) {
                 com.procompress.vault.vault.OriginalHashes.record(getApplication(), out.name, info.uri)
